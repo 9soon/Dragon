@@ -1264,6 +1264,88 @@ function hotshotPlanOf(x) {
   }
 }
 
+/* ------------------------------------------------------------------ *
+ * T+1 早封 1–2 板：借鉴公开开源 T1 选股器的 A 类口径
+ * - 1–2 板、10:30 前首封、0 炸板、今日可成交（非一字 / 秒板）
+ * - 封单 ≥0.5%、换手 1.5–10%、流通 10–300 亿、同板块 ≥2 家涨停
+ * - 只做次日观察与台账验证，不占严格三关名额，不计推荐胜率
+ * 公开项目的“胜率”多为自报或样本内结果，这里只借口径，不借结论。
+ * ------------------------------------------------------------------ */
+function buildT1BoardWatch(items) {
+  const list = Array.isArray(items) ? items : []
+  const eligible = []
+  for (const x of list) {
+    const stock = x.stock || {}
+    const code = String(stock.code || '')
+    if (!/^(00|60)/.test(code)) continue
+    if (is20cmCode(code) || /ST/i.test(stock.name || '')) continue
+    const lbc = num(x.lbc, 0)
+    if (lbc < 1 || lbc > 2) continue
+    if (!x.tradableBoard) continue
+    if (!x.sector || num(x.sector.todayCount, 0) < 2) continue
+    if (!x.seal || num(x.seal.minutes, 999) > 60) continue
+    if (num(stock.blowCount, 0) > 0) continue
+    const sealRatio = num(x.seal.sealRatio, 0)
+    if (sealRatio < 0.5) continue
+    const turnover = num(stock.turnover, 0)
+    if (turnover < 1.5 || turnover > 10) continue
+    const capYi = num(stock.floatCap, 0) / 1e8
+    if (capYi < 10 || capYi > 300) continue
+    if (x.nuclear && x.nuclear.level === 'high') continue
+    if (x.nuclearNext && x.nuclearNext.level === 'high') continue
+    eligible.push(x)
+  }
+  eligible.sort(
+    (a, b) =>
+      num(a.seal.minutes, 999) - num(b.seal.minutes, 999) ||
+      num(b.seal.sealRatio, 0) - num(a.seal.sealRatio, 0) ||
+      num(b.sector.todayCount, 0) - num(a.sector.todayCount, 0) ||
+      num(b.hotScore, 0) - num(a.hotScore, 0)
+  )
+  return eligible.slice(0, 5).map((x, i) => {
+    const stock = x.stock
+    const lbc = num(x.lbc, 0)
+    const sealRatio = round(num(x.seal.sealRatio, 0), 2)
+    const turnover = round(num(stock.turnover, 0), 1)
+    const capYi = round(num(stock.floatCap, 0) / 1e8, 1)
+    const sectorCount = num(x.sector.todayCount, 0)
+    return {
+      rank: i + 1,
+      code: stock.code,
+      name: stock.name,
+      sector: x.sector.name,
+      lbc,
+      close: stockCloseOf(stock),
+      score: x.hotScore,
+      firstSealLabel: sealTimeLabel(stock.firstSeal),
+      sealMinutes: num(x.seal.minutes, null),
+      sealRatio,
+      turnover,
+      blowCount: 0,
+      floatCapYi: capYi,
+      sectorCount,
+      sectorHeat: num(x.sector.heat, 0),
+      sectorGates: num(x.sector.gatesPassed, 0),
+      sectorReady: !!x.sector.dataReady,
+      tradableBoard: true,
+      oneWord: false,
+      tags: ['T+1 早封 1–2 板', '0 炸板', `${lbc} 板`],
+      why: [
+        `${lbc} 板 · 首封 ${sealTimeLabel(stock.firstSeal)} · 0 炸板 · 封单 ${sealRatio}% · 换手 ${turnover}% · 流通 ${capYi} 亿`,
+        `同板块 ${sectorCount} 家涨停 · 热度 ${num(x.sector.heat, 0)} · ${
+          x.sector.dataReady ? '板块三关全过' : `过 ${num(x.sector.gatesPassed, 0)}/3 关`
+        }`,
+        'T+1 口径：1–2 板、10:30 前首封、0 炸板、封单 ≥0.5%、换手 1.5–10%、流通 10–300 亿、同板块 ≥2 家；只观察，不计推荐胜率。'
+      ],
+      risks: [
+        lbc === 1 ? '首板尚未建立市场地位，次日只验证一进二' : '二板高度竞争，次日看竞价与回封',
+        x.sector.dataReady ? '' : '板块三关未全过，只按同板家数与热度参考',
+        num(x.seal.minutes, 0) > 30 ? '首封在 10:00 后，主动性弱于早盘板' : ''
+      ].filter(Boolean)
+    }
+  })
+}
+
 function buildHotshotSection(items) {
   const list = Array.isArray(items) ? items : []
   const byScore = (a, b) =>
@@ -1414,6 +1496,8 @@ function buildHotshotSection(items) {
     if (watch.length >= 3) break
   }
 
+  const t1 = buildT1BoardWatch(list)
+
   const todayList = hits.map((x, i) => ({
     rank: i + 1,
     code: x.stock.code,
@@ -1533,6 +1617,11 @@ function buildHotshotSection(items) {
     tomorrow: {
       ready: tomorrowReady,
       watch: tomorrowWatch,
+      t1,
+      t1Note:
+        t1.length === 0
+          ? '今天没有同时满足 T+1 早封 1–2 板口径的票：1–2 板、10:30 前首封、0 炸板、封单 ≥0.5%、换手 1.5–10%、流通 10–300 亿、同板块 ≥2 家；不降条件凑数。'
+          : `T+1 早封 1–2 板 ${t1.length} 只，按首封时间优先排序；只做次日观察，不占严格三关名额，不计推荐胜率。`,
       empty: tomorrowReady.length === 0,
       note:
         tomorrowReady.length === 0
@@ -4641,6 +4730,14 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
     .filter((x) => !x.acceptable && !preparation.some((p) => p.code === x.code))
     .slice(0, 8)
     .map((x, i) => ({ ...x, rank: i + 1 }))
+  /* T+1 早封 1–2 板：独立观察口径，不占严格三强名额；台账单独验证 */
+  const t1Watch =
+    (dashboard.review &&
+      dashboard.review.plan &&
+      dashboard.review.plan.hotshot &&
+      dashboard.review.plan.hotshot.tomorrow &&
+      dashboard.review.plan.hotshot.tomorrow.t1) ||
+    []
 
   const watchSectors = sectors
     .filter((s) => !s.dataReady)
@@ -4663,6 +4760,7 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
     '只做板块核心，不做杂毛补涨；没有催化核验的标的不进入计划。',
     '盘后只留最强 3 只，按隔夜分排序；严格候选不足 3 只就空着，不用弱票凑数。',
     '今日一字 / 秒板不进隔夜三强：次日只能看竞价换手，不给舒服区间就不挂。',
+    'T+1 早封 1–2 板只用公开 T1 选股口径做观察：1–2 板、10:30 前首封、0 炸板、封单 ≥0.5%、换手 1.5–10%、流通 10–300 亿、同板块 ≥2 家；不占三强名额，不计推荐胜率。',
     '剔除科创板 688/689、创业板 300/301 的 20cm；它们不进入隔夜推荐与准备池，避免和 10cm 打板纪律混用。',
     '竞价高开 1%–4% 才执行；高开超过 6% 放弃，低开超过 -2% 放弃。',
     '单票 ≤ 10%，隔夜总仓 ≤ 30%；次日竞价不及预期先撤单，不摊低成本。',
@@ -4690,6 +4788,7 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
     recommendations,
     preparation,
     watchlist,
+    t1Watch,
     watchSectors,
     rules,
     profile: profileSummary(profile),

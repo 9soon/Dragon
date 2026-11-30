@@ -36,7 +36,8 @@ const OVERNIGHT_COHORTS = [
   { key: 'strict', field: 'items', label: '严格三强', actionable: true },
   { key: 'standby', field: 'standby', label: '候选未执行', actionable: false },
   { key: 'prep', field: 'prep', label: '准备池', actionable: false },
-  { key: 'watch', field: 'watch', label: '观察池', actionable: false }
+  { key: 'watch', field: 'watch', label: '观察池', actionable: false },
+  { key: 't1', field: 't1', label: 'T+1 早封 1–2 板', actionable: false }
 ]
 
 const GAP_LABELS = {
@@ -193,6 +194,15 @@ function buildOvernightRecord(dashboard) {
     watch.push(next)
   })
 
+  /* T+1 早封 1–2 板：独立观察口径，允许与准备 / 观察池重叠；
+   * 它只验证这套公开规则，不计入严格推荐，也不影响其他桶的样本 */
+  const t1 = []
+  ;(brief.t1Watch || []).forEach((item, i) => {
+    const next = normalizeOvernightItem(item, 't1', i + 1)
+    if (!next) return
+    t1.push(next)
+  })
+
   return {
     final: true,
     mode: brief.mode.key,
@@ -211,7 +221,8 @@ function buildOvernightRecord(dashboard) {
     items: executable ? candidates : [],
     standby: executable ? [] : candidates,
     prep,
-    watch
+    watch,
+    t1
   }
 }
 
@@ -674,6 +685,7 @@ function buildLearning(rows) {
   const standby = rows.filter((x) => x.cohort === 'standby')
   const prep = rows.filter((x) => x.cohort === 'prep')
   const watch = rows.filter((x) => x.cohort === 'watch')
+  const t1 = rows.filter((x) => x.cohort === 't1')
 
   const gapBuckets = ['lowOpen', 'flatOpen', 'trigger', 'highChase', 'abandonGap'].map(
     (key) => bucketStats(GAP_LABELS[key], rows.filter((x) => x.trigger === key))
@@ -683,8 +695,8 @@ function buildLearning(rows) {
     lbc: buildBuckets(rows, 'lbc', LBC_BUCKETS),
     gap: gapBuckets,
     heat: buildBuckets(rows, 'sectorHeat', HEAT_BUCKETS),
-    cohort: [strict, standby, prep, watch].map((list, i) =>
-      bucketStats(['严格三强', '候选未执行', '准备池', '观察池'][i], list)
+    cohort: [strict, standby, prep, watch, t1].map((list, i) =>
+      bucketStats(['严格三强', '候选未执行', '准备池', '观察池', 'T+1 早封 1–2 板'][i], list)
     )
   }
 
@@ -739,6 +751,18 @@ function buildLearning(rows) {
         }`
       )
     }
+    const t1Trig = t1.filter(
+      (x) => x.status === 'evaluated' && x.trigger === 'trigger'
+    )
+    if (t1Trig.length >= MIN_BUCKET) {
+      const t1Wins = t1Trig.filter((x) => x.dayRet > 0).length
+      notes.push(
+        `T+1 早封 1–2 板观察口径触发胜率 ${round(
+          (t1Wins / t1Trig.length) * 100,
+          1
+        )}%（${t1Wins}/${t1Trig.length}）；只验证公开 T1 规则，不计入推荐胜率。`
+      )
+    }
     notes.push('分桶只描述历史，不预测下一只；达到样本阈值前不自动调整权重。')
   }
 
@@ -750,7 +774,7 @@ function signedPct(v) {
   return `${v > 0 ? '+' : ''}${v}%`
 }
 
-function buildOvernightShare({ window, strict, standby, prep, watch, learning, days }) {
+function buildOvernightShare({ window, strict, standby, prep, watch, t1, learning, days }) {
   const lines = [`龙脉隔夜台账 · 近 ${window.days} 个定稿日`]
   lines.push(
     `严格三强：记录 ${strict.samples} · 已核对 ${strict.evaluated} · 触发 ${strict.triggered} · 胜率 ${
@@ -780,6 +804,15 @@ function buildOvernightShare({ window, strict, standby, prep, watch, learning, d
       } · 开→收 ${signedPct(watch.avgRet)}`
     )
   }
+  if (t1.samples) {
+    lines.push(
+      `T+1 早封 1–2 板（只观察）：已核对 ${t1.evaluated} · 触发 ${t1.triggered} · 胜率 ${
+        t1.winRate == null ? '--' : `${t1.winRate}%`
+      } · 开→收 ${signedPct(t1.avgRet)} · 晋级率 ${
+        t1.promoRate == null ? '--' : `${t1.promoRate}%`
+      }`
+    )
+  }
   const latest = days && days.length ? days[0] : null
   if (latest) {
     const strictNames = latest.strictNames.length
@@ -791,6 +824,9 @@ function buildOvernightShare({ window, strict, standby, prep, watch, learning, d
     }
     if (latest.prepNames.length) {
       lines.push(`准备池观察：${latest.prepNames.join('、')}（只观察，不挂单）`)
+    }
+    if (latest.t1Names && latest.t1Names.length) {
+      lines.push(`T+1 早封 1–2 板观察：${latest.t1Names.join('、')}（独立口径，不计推荐）`)
     }
   }
   if (learning.notes.length) lines.push(`学习：${learning.notes[0]}`)
@@ -880,12 +916,14 @@ async function buildRecAudit({ days = 10 } = {}) {
   const standby = summarize(overnightRows.filter((x) => x.cohort === 'standby'))
   const prep = summarize(overnightRows.filter((x) => x.cohort === 'prep'))
   const watch = summarize(overnightRows.filter((x) => x.cohort === 'watch'))
+  const t1 = summarize(overnightRows.filter((x) => x.cohort === 't1'))
   const learning = buildLearning(overnightRows)
   const overnightDays = overnightDayResults.map((d) => {
     const strictRows = cohortRows(d.rows, 'strict')
     const standbyRows = cohortRows(d.rows, 'standby')
     const prepRows = cohortRows(d.rows, 'prep')
     const watchRows2 = cohortRows(d.rows, 'watch')
+    const t1Rows = cohortRows(d.rows, 't1')
     return {
       date: d.date,
       status: d.status,
@@ -896,11 +934,13 @@ async function buildRecAudit({ days = 10 } = {}) {
       standbyNames: standbyRows.map((x) => x.name),
       prepNames: prepRows.map((x) => x.name),
       watchNames: watchRows2.map((x) => x.name),
+      t1Names: t1Rows.map((x) => x.name),
       stats: {
         strict: summarize(strictRows),
         standby: summarize(standbyRows),
         prep: summarize(prepRows),
-        watch: summarize(watchRows2)
+        watch: summarize(watchRows2),
+        t1: summarize(t1Rows)
       },
       rows: d.rows
     }
@@ -918,6 +958,7 @@ async function buildRecAudit({ days = 10 } = {}) {
     standby,
     prep,
     watch,
+    t1,
     learning,
     gates: summarizeGates(selected),
     days: overnightDays,
@@ -927,6 +968,7 @@ async function buildRecAudit({ days = 10 } = {}) {
       standby,
       prep,
       watch,
+      t1,
       learning,
       days: overnightDays
     }),
@@ -934,6 +976,7 @@ async function buildRecAudit({ days = 10 } = {}) {
       '隔夜台账只记录盘后定稿（15:00 后）的隔夜候选；盘中预演不写入，避免计划未定就留样本。',
       '只有三关 + 情绪修复/主升（status=ready）的候选才算严格三强；情绪未确认时页面仍会展示候选，但台账单列“候选未执行”，不计入推荐胜率。',
       '严格三强是唯一按“推荐”统计的样本；候选未执行、准备池与观察池只作对照，不挂单、不计入推荐胜率。',
+      'T+1 早封 1–2 板是独立观察口径：1–2 板、10:30 前首封、0 炸板、封单 ≥0.5%、换手 1.5–10%、流通 10–300 亿、同板块 ≥2 家；允许与准备 / 观察池重叠，只验证规则，不计入推荐胜率。',
       '执行口径固定：竞价高开 1%–4% 触发，>6% 放弃，<-2% 放弃；开→收按次日开盘价近似竞价成交。',
       '一字 / 秒板不进严格三强；准备池、观察池保留“今日一字 / 秒板”标记，只用于对照。',
       '样本少于 5 只只展示方向，不自动调权重；台账从功能上线开始积累，不补造历史。'
@@ -985,7 +1028,8 @@ async function buildRecAudit({ days = 10 } = {}) {
               strict: (ov.items || []).length,
               standby: (ov.standby || []).length,
               prep: (ov.prep || []).length,
-              watch: (ov.watch || []).length
+              watch: (ov.watch || []).length,
+              t1: (ov.t1 || []).length
             }
           : null
       }

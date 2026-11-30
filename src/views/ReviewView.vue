@@ -100,6 +100,9 @@ const hotshotReady = computed(
 const hotshotWatch = computed(
   () => (hotshot.value && hotshot.value.tomorrow && hotshot.value.tomorrow.watch) || []
 )
+const hotshotT1 = computed(
+  () => (hotshot.value && hotshot.value.tomorrow && hotshot.value.tomorrow.t1) || []
+)
 const overnightBrief = computed(() => props.dashboard.overnightBrief || null)
 const overnightTop = computed(() =>
   ((overnightBrief.value && overnightBrief.value.recommendations) || []).slice(0, 3)
@@ -164,6 +167,7 @@ const onStrict = computed(() => (recOvernight.value && recOvernight.value.strict
 const onStandby = computed(() => (recOvernight.value && recOvernight.value.standby) || {})
 const onPrep = computed(() => (recOvernight.value && recOvernight.value.prep) || {})
 const onWatch = computed(() => (recOvernight.value && recOvernight.value.watch) || {})
+const onT1 = computed(() => (recOvernight.value && recOvernight.value.t1) || {})
 const onLearning = computed(() => (recOvernight.value && recOvernight.value.learning) || null)
 const onGates = computed(() => (recOvernight.value && recOvernight.value.gates) || null)
 const onDays = computed(() => (recOvernight.value && recOvernight.value.days) || [])
@@ -645,6 +649,12 @@ function tierTone(v) {
               · 胜率 {{ onWatch.winRate }}%</template
             >
           </span>
+          <span v-if="onT1.samples">
+            T+1 早封 1–2 板（只观察）：核对 {{ onT1.evaluated || 0 }} · 触发
+            {{ onT1.triggered || 0 }}<template v-if="onT1.winRate != null">
+              · 胜率 {{ onT1.winRate }}%</template
+            >
+          </span>
         </div>
 
         <div v-if="onLearning" class="on-learning">
@@ -733,7 +743,8 @@ function tierTone(v) {
               <span class="rec-day-action">
                 严格 {{ day.stats.strict.samples }} · 待命
                 {{ day.stats.standby.samples }} · 准备 {{ day.stats.prep.samples }} · 观察
-                {{ day.stats.watch.samples }}
+                {{ day.stats.watch.samples }} · T+1
+                {{ (day.stats.t1 && day.stats.t1.samples) || 0 }}
               </span>
               <span class="rec-day-stat">
                 触发 {{ day.stats.strict.triggered }}/{{ day.stats.strict.evaluated }}
@@ -763,7 +774,9 @@ function tierTone(v) {
               严格 0 只；<template v-if="day.standbyNames.length"
               >候选未执行 {{ day.standbyNames.join('、') }}；</template>准备池
               {{ day.prepNames.join('、') || '无' }}<template v-if="day.watchNames.length"
-              >；观察池 {{ day.watchNames.join('、') }}</template>（对照，不挂单）
+              >；观察池 {{ day.watchNames.join('、') }}</template
+              ><template v-if="day.t1Names && day.t1Names.length"
+              >；T+1 观察 {{ day.t1Names.join('、') }}</template>（对照，不挂单）
             </p>
             <p v-if="!day.rows.length" class="on-obs-line">
               没有候选记录：{{ day.reason || '数据不足' }}
@@ -774,7 +787,7 @@ function tierTone(v) {
             type="button"
             @click="onShowObservations = !onShowObservations"
           >
-            {{ onShowObservations ? '只看严格三强' : '展开准备池 / 观察池对照' }}
+            {{ onShowObservations ? '只看严格三强' : '展开准备池 / 观察池 / T+1 对照' }}
           </button>
         </div>
         <div v-else class="rec-empty">
@@ -792,8 +805,9 @@ function tierTone(v) {
         </div>
 
         <p class="rec-note">
-          隔夜台账只记录 15:00 后定稿的计划；只有三关 + 情绪修复/主升的候选才算严格三强，是唯一按“推荐”统计的样本。情绪未确认的候选、准备池与观察池只作对照，不挂单、不计入推荐胜率。
+          隔夜台账只记录 15:00 后定稿的计划；只有三关 + 情绪修复/主升的候选才算严格三强，是唯一按“推荐”统计的样本。情绪未确认的候选、准备池、观察池与 T+1 早封 1–2 板只作对照，不挂单、不计入推荐胜率。
           执行口径固定为竞价高开 1%–4% 触发，&gt;6% 放弃，&lt;-2% 放弃；一字 / 秒板不进严格三强。
+          T+1 早封 1–2 板口径：1–2 板、10:30 前首封、0 炸板、封单 ≥0.5%、换手 1.5–10%、流通 10–300 亿、同板块 ≥2 家；只验证规则，不是买入建议。
           样本少于 5 只只展示方向，不自动调权重；不补造历史。
         </p>
       </div>
@@ -1248,6 +1262,7 @@ function tierTone(v) {
           把三家公开打法拆成可检查条件：首板要板块效应，二板看缩量与分歧，只做板块龙一；
           没有合格载体就空仓。明日待选只从板块三关全过、且是板块龙一的 1–2 板里取；
           今日一字 / 秒板买不到，不进明日待选，只观察竞价换手；龙一是 3 板或只过 1–2 关的降为观察。
+          另按公开 T1 选股口径单列「早封 1–2 板」观察：10:30 前首封、0 炸板、同板块 ≥2 家，只做次日验证，不计推荐。
           审美分只用于排序，不是胜率；催化未核验前只算待选。
         </p>
       </div>
@@ -1349,6 +1364,31 @@ function tierTone(v) {
             </div>
             <p>{{ item.reason }}</p>
           </div>
+        </div>
+
+        <div class="hotshot-watch hotshot-t1">
+          <div class="hotshot-subhead">
+            <span>T+1 早封 1–2 板 · 只观察</span>
+            <span>
+              {{ hotshotT1.length }} 只 · {{ overnightFinal ? '收盘定稿' : '盘中会变 · 收盘后定稿' }}
+              · 不计推荐 / 胜率
+            </span>
+          </div>
+          <div v-if="hotshotT1.length">
+            <div v-for="item in hotshotT1" :key="'t1-' + item.code" class="hotshot-watch-row">
+              <div class="hotshot-watch-title">
+                <b>{{ item.name }}</b>
+                <span>{{ item.code }}</span>
+                <span>{{ item.lbc }} 板</span>
+                <span>{{ item.sector }}</span>
+                <em>封 {{ item.firstSealLabel }}</em>
+              </div>
+              <p>{{ item.why[0] }}</p>
+              <p class="hotshot-line">{{ item.why[1] }}</p>
+            </div>
+          </div>
+          <div v-else class="promo-empty">{{ hotshot.tomorrow.t1Note }}</div>
+          <p v-if="hotshotT1.length" class="promo-foot">{{ hotshot.tomorrow.t1Note }}</p>
         </div>
 
         <p class="promo-foot">

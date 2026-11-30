@@ -585,6 +585,7 @@ async function buildDashboard() {
       recommendations: (overnight.recommendations || []).slice(0, overnight.topN || 3).map(trim),
       preparation: (overnight.preparation || []).slice(0, 5).map(trim),
       watchlist: (overnight.watchlist || []).slice(0, 8).map(trim),
+      t1Watch: (overnight.t1Watch || []).slice(0, 5).map(trim),
       nodeBoard: overnight.nodeBoard || null,
       updatedAt: overnight.generatedAt
     }
