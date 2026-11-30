@@ -356,6 +356,9 @@ const conclusion = computed(() => {
     parts.push('已有板块通过数据三关。下一步只做人工催化核验，围绕最强核心制定分歧买点，不做跟风补涨的临时起意。')
   }
   parts.push('复盘写在收盘后，执行放在计划里；不把盘中冲动带进明天的交易。')
+  if (gate.provisional) {
+    parts.push('注意：当前是盘中口径，涨停池、晋级率与板块家数会随封板数变化，14:30 后仍成立才算定稿。')
+  }
   return parts.join('')
 })
 

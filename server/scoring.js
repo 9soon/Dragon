@@ -1,6 +1,6 @@
 'use strict'
 
-const { clamp, round, stripLevel, num, is20cmCode } = require('./util')
+const { clamp, round, stripLevel, num, is20cmCode, isBseCode } = require('./util')
 
 const ROLE_LABELS = {
   dragon: '情绪连板龙',
@@ -640,10 +640,10 @@ function buildPromotion(prevPool, todayPool) {
     return t && t.lbc >= 2
   })
   const contPromoted = prevCont.filter((s) => todayMap.has(s.code))
-  /* 主板口径：与选股 / 推荐一致，剔除双创 20cm 与 ST。
-   * 防守信号不能拿系统根本不交易的票来判，否则会被 20cm 的低晋级率拖进空仓。 */
+  /* 主板口径：与选股 / 推荐一致，剔除双创 20cm、北交所 30cm 与 ST。
+   * 防守信号不能拿系统根本不交易的票来判，否则会被 20cm / 北交所的低晋级率拖进空仓。 */
   const corePrev = prevPool.filter(
-    (s) => !is20cmCode(s.code) && !/ST/i.test(s.name || '')
+    (s) => !is20cmCode(s.code) && !isBseCode(s.code) && !/ST/i.test(s.name || '')
   )
   const corePromoted = corePrev.filter((s) => todayMap.has(s.code))
   return {

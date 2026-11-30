@@ -68,6 +68,10 @@ const gateEmpty = computed(() => props.dashboard.gate && props.dashboard.gate.ke
         <span class="chip chip--gold">{{ dashboard.gate.label }}</span>
         {{ dashboard.gate.detail }}
       </div>
+      <div v-if="dashboard.gate.provisional" class="catalyst-strip">
+        <span class="chip chip--warn">盘中未定稿</span>
+        <span>{{ dashboard.gate.note }}</span>
+      </div>
       <div v-if="rumorPicks.length" class="catalyst-strip">
         <span class="chip chip--red">传闻排除</span>
         <span>{{ rumorPicks.map((p) => p.name).join('、') }} 所属方向被标记为纯传闻，已从执行清单剔除。</span>

@@ -56,24 +56,61 @@ async function emFetch(url, opts = {}) {
   }
 }
 
+const POOL_PAGE_SIZE = 1000
+const POOL_TOPUP_SIZES = [500, 300, 200]
+const POOL_MAX_PAGES = 4
+
+async function fetchPoolPage(action, date, pageIndex, pageSize = POOL_PAGE_SIZE) {
+  const url =
+    `https://push2ex.eastmoney.com/${action}?ut=${UT_POOL}&dpt=wz.ztzt` +
+    `&Pageindex=${pageIndex}&pagesize=${pageSize}&sort=fbt%3Aasc&date=${date}&_=${Date.now()}`
+  const json = await fetchJson(url, { timeout: 12000 })
+  if (!json || json.rc !== 0 || !json.data) {
+    return { total: 0, list: [], qdate: '' }
+  }
+  return {
+    total: num(json.data.tc, 0),
+    list: Array.isArray(json.data.pool) ? json.data.pool : [],
+    qdate: String(json.data.qdate || '')
+  }
+}
+
 async function getPool(date, kind = 'zt') {
   const today = dateStamp(new Date())
   const ttl = date === today ? 8000 : 1000 * 60 * 60
   return cached(`pool:${kind}:${date}`, ttl, async () => {
     const action =
       kind === 'zb' ? 'getTopicZBPool' : kind === 'dt' ? 'getTopicDTPool' : 'getTopicZTPool'
-    const url =
-      `https://push2ex.eastmoney.com/${action}?ut=${UT_POOL}&dpt=wz.ztzt` +
-      `&Pageindex=0&pagesize=300&sort=fbt%3Aasc&date=${date}&_=${Date.now()}`
-    const json = await fetchJson(url, { timeout: 12000 })
-    if (!json || json.rc !== 0 || !json.data) {
-      return { date, total: 0, items: [] }
+    /* 东方财富涨停池在涨停家数较多时会截断 / 重复：11-27 实际 417 家，
+       pagesize=300 只回 300 家；单页 1000 又会因排序并列漏掉部分代码。
+       先取 1000 条，再按 tc 用 500 / 200 的页大小补取，按代码去重。 */
+    const poolMap = new Map()
+    let total = 0
+    let qdate = ''
+    const first = await fetchPoolPage(action, date, 0, POOL_PAGE_SIZE)
+    total = Math.max(total, first.total)
+    qdate = first.qdate || qdate
+    for (const x of first.list) poolMap.set(String(x.c || ''), x)
+
+    if (poolMap.size < total) {
+      for (const size of POOL_TOPUP_SIZES) {
+        if (poolMap.size >= total) break
+        for (let page = 0; page < POOL_MAX_PAGES && poolMap.size < total; page++) {
+          const next = await fetchPoolPage(action, date, page, size)
+          total = Math.max(total, next.total)
+          qdate = next.qdate || qdate
+          for (const x of next.list) poolMap.set(String(x.c || ''), x)
+          if (next.list.length < size) break
+        }
+      }
     }
-    const list = Array.isArray(json.data.pool) ? json.data.pool : []
+
+    const list = Array.from(poolMap.values())
+    if (!list.length) return { date, total, items: [] }
     return {
       date,
-      marketDate: String(json.data.qdate || date),
-      total: num(json.data.tc, list.length),
+      marketDate: qdate || date,
+      total: Math.max(total, list.length),
       items: list.map((x) => normalizePoolItem(x, kind))
     }
   })

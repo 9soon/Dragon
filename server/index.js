@@ -452,6 +452,10 @@ async function buildDashboard() {
     }
   }
   sentiment.gate = gate
+  gate.provisional = !!market.live
+  if (gate.provisional) {
+    gate.note = '盘中口径：涨停池、晋级率与板块家数会随封板数变化，14:30 后仍成立才算定稿。'
+  }
   sentiment.dataGate = {
     readyCount,
     candidateCount: sectorData.counts.mainCandidates,

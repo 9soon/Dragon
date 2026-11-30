@@ -30,7 +30,8 @@ const {
   num,
   sleep,
   stripLevel,
-  is20cmCode
+  is20cmCode,
+  isBseCode
 } = require('./util')
 const {
   peekPromotionCalibration,
@@ -1367,7 +1368,7 @@ function buildHotshotSection(items) {
   for (const x of list
     .filter((item) => {
       if (item.lbc < 1 || item.lbc > 3) return false
-      if (is20cmCode(item.stock.code)) return false
+      if (is20cmCode(item.stock.code) || isBseCode(item.stock.code)) return false
       if (!item.sector || !sectorOk(item)) return false
       if (num(item.stock.blowCount, 0) >= 3 || num(item.stock.turnover, 0) > 40) return false
       if (item.seal.late || item.seal.sealRatio < 0.7) return false
@@ -1390,7 +1391,7 @@ function buildHotshotSection(items) {
       const stock = x.stock
       const lbc = x.lbc
       if (lbc < 1 || lbc > 2) return false
-      if (is20cmCode(stock.code)) return false
+      if (is20cmCode(stock.code) || isBseCode(stock.code)) return false
       /* 一字 / 秒板今天买不到，不能拿买不到的样本做明日执行清单 */
       if (!x.tradableBoard) return false
       /* 明日待选只从三关全过的板块里取；只过 1–2 关的降为观察，不降标准补位 */
@@ -1479,7 +1480,7 @@ function buildHotshotSection(items) {
   for (const x of list
     .filter((item) => {
       if (item.lbc < 1 || item.lbc > 2) return false
-      if (is20cmCode(item.stock.code)) return false
+      if (is20cmCode(item.stock.code) || isBseCode(item.stock.code)) return false
       if (!item.sector || readySet.has(item.stock.code)) return false
       if (num(item.stock.blowCount, 0) >= 4 || num(item.stock.turnover, 0) > 40) return false
       if (item.seal.veryLate) return false
@@ -1631,7 +1632,7 @@ function buildHotshotSection(items) {
     notes: [
       '审美分 = 30% 封板 + 18% 板块 + 14% 节点 + 12% 身位 + 8% 市值 + 8% 换手 + 5% 弱转强 + 5% 板块地位；只用于排序，不是胜率。',
       '明日待选只从“三关全过 + 板块龙一”的 1–2 板里取；板块龙头是 3 板或只过 1–2 关时，宁可空仓，不降标准补位。',
-      '20cm 标的（科创板 688/689、创业板 300/301）不进入今日命中、明日待选与观察清单；涨停统计仍按全市场。',
+      '20cm / 北交所标的（科创板 688/689、创业板 300/301、北交所 4/8/92）不进入今日命中、明日待选与观察清单；涨停统计仍按全市场。',
       '北京炒家偏好首板套利、板块效应与缩量二板；92科比只做高位龙头或低位首板 / 一进二，避开中位；全能的野人强调龙空龙，不是龙一就空仓。以上来自公开访谈与复盘总结，未验证其宣称胜率。',
       '板块采用行业板块口径，和概念题材不完全等价；打板前必须人工核对催化与同板块是否真的一条主线。',
       '缩量二板是加分项，但开板承接未知；首板换手过低多是关注度不足。',
@@ -1939,8 +1940,10 @@ function buildReviewPlan({ sentiment, gate, pool, sectors, quotesByCode }) {
     })
   }
 
-  /* 推荐口径：20cm 不进入晋级榜 / 龙头 / 高位观察 / 剔除池 / 打板客，只留在涨停统计 */
-  const recommendable = items.filter((x) => !is20cmCode(x.stock.code))
+  /* 推荐口径：20cm / 北交所 30cm 不进入晋级榜 / 龙头 / 高位观察 / 剔除池 / 打板客，只留在涨停统计 */
+  const recommendable = items.filter(
+    (x) => !is20cmCode(x.stock.code) && !isBseCode(x.stock.code)
+  )
 
   function passesFrontRow(x) {
     return (
@@ -2348,7 +2351,7 @@ function buildReviewPlan({ sentiment, gate, pool, sectors, quotesByCode }) {
           calMetrics.baselineBrier
         }。模型权重 ${calWeight}，只校准排序，不是胜率。`
       : '校准：历史样本不足或未通过走样本外检验，晋级估算仍只用规则口径。',
-    '口径：涨停家数与高度统计为全市场；推荐、晋级榜、龙头与明日待选剔除科创板 688/689、创业板 300/301 的 20cm。'
+    '口径：涨停家数与高度统计为全市场；推荐、晋级榜、龙头与明日待选剔除科创板 688/689、创业板 300/301 的 20cm 与北交所 4/8/92 的 30cm。'
   ]
 
   return {
@@ -2386,6 +2389,11 @@ function buildReviewPlan({ sentiment, gate, pool, sectors, quotesByCode }) {
     baseRates: { first: firstBase, continuation: contBase },
     calibration: calibrationSummary(cal),
     notes: [
+      ...(gate && gate.provisional
+        ? [
+            '盘中口径：涨停池、晋级率、炸板率与板块家数会随封板数变化；本文的“空仓 / 能出手”在 14:30 前只是盘中快照，收盘后以定稿为准。'
+          ]
+        : []),
       calibrationUsedGlobal
         ? `晋级概率 = 规则估算（晋级率平滑先验 × 高度 × 质量 × 瑕疵）× ${round(
             1 - calWeight,
@@ -2549,8 +2557,8 @@ function candidateUniverse(dashboard) {
 function prepRank(entries, sentiment, profile) {
   return entries
     .filter((e) => e.stock && num(e.stock.price, null) != null)
-    /* 准备池 / 隔夜推荐只做非 20cm；双创留给用户自己复盘，不进入推荐 */
-    .filter((e) => !is20cmCode(e.stock.code))
+    /* 准备池 / 隔夜推荐只做主板；20cm 与北交所留给用户自己复盘，不进入推荐 */
+    .filter((e) => !is20cmCode(e.stock.code) && !isBseCode(e.stock.code))
     .filter((e) => num(e.stock.lbc, 0) >= 2)
     .filter((e) => {
       const s = e.sector
@@ -2770,7 +2778,7 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
         stage.note,
         '非交易时段不计算竞价 / 盘中分，避免把历史涨幅伪装成实时强度。',
         '下方准备池按节点、情绪、连板高度、流通市值、弱转强与封板质量选最强 5 只，用于下一场竞价前准备。',
-        '准备池与竞价榜剔除科创板 688/689、创业板 300/301 的 20cm 标的；不是没有行情，而是不进入本工具的推荐口径。',
+        '准备池与竞价榜剔除科创板 688/689、创业板 300/301 的 20cm 与北交所 4/8/92 的 30cm；不是没有行情，而是不进入本工具的推荐口径。',
         '预警推荐只在交易时段生成；刷新页面不会清空当天已经记录的推荐与时间。',
         profile ? '准备池已叠加老龙头画像匹配；画像只是样本统计，不是准确率。' : '老龙头画像尚未就绪，当前只展示基础条件。'
       ],
@@ -2929,7 +2937,7 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
       for (const q of tailScan.items || []) {
         if (!q.code || map.has(q.code)) continue
         if (!/^\d{6}$/.test(q.code)) continue
-        if (is20cmCode(q.code)) continue
+        if (is20cmCode(q.code) || isBseCode(q.code)) continue
         const industry = q.industry || ''
         const sector = matchSectorLoose(industry)
         map.set(q.code, {
@@ -3029,8 +3037,8 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
 
   const strong = []
   for (const c of live) {
-    /* 20cm 仍参与同板块强势度统计，但不进入榜单 / 预警 / 可执行候选 */
-    if (is20cmCode(c.code)) continue
+    /* 20cm / 北交所仍参与同板块强势度统计，但不进入榜单 / 预警 / 可执行候选 */
+    if (is20cmCode(c.code) || isBseCode(c.code)) continue
     if (c.pct == null) continue
     const pct = c.pct
     const limitPct = limitRatioFor(c.code) * 100
@@ -3352,7 +3360,7 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
   } else if (tailBoard.status === 'empty') {
     notes.push('尾盘超预期为空：没有同时满足中低位、未涨停、收盘强、板块有涨停核心的票，不为凑数放宽。')
   }
-  notes.push('本榜与预警剔除科创板 688/689、创业板 300/301 的 20cm 标的；20cm 不进入推荐，也不弹窗。')
+  notes.push('本榜与预警剔除科创板 688/689、创业板 300/301 的 20cm 与北交所 4/8/92 的 30cm；它们不进入推荐，也不弹窗。')
   notes.push(
     '另剔除“三板组 / 核按钮”高风险：小盘冷门票用一字 / T 字缩量加速到 3–4 板、封单极大、无板块主线，常在竞价撤单砸盘；高分也不进推荐，只在候选卡上标红。'
   )
@@ -3714,6 +3722,7 @@ function tailExpectationScore(x, ctx = {}) {
 function tailRejectReason(x, ctx = {}) {
   if (!x || !x.code) return '无代码'
   if (is20cmCode(x.code)) return '双创 20cm'
+  if (isBseCode(x.code)) return '北交所 30cm'
   if (!x.tailScan && x.status !== 'watch' && x.status !== 'confirm') return '未入尾盘超预期池'
   if (x.sealed) return '已涨停 / 买不进'
   /* 今日涨停池里的开板 / 炸板票不进尾盘超预期：今天已经证明封不住，明天先按风险处理 */
@@ -4140,8 +4149,9 @@ function auctionHighConfidence(x, intraday = false) {
 /* 与 eligible 同一口径，但返回“卡在哪一关”，用于每日空榜诊断 */
 function auctionAlertReject(x, intraday = false) {
   if (!x || !x.code) return '无代码'
-  /* 20cm 直接不提醒：科创板 688/689、创业板 300/301 */
+  /* 20cm / 北交所直接不提醒：科创板 688/689、创业板 300/301、北交所 4/8/92 */
   if (is20cmCode(x.code)) return '双创 20cm'
+  if (isBseCode(x.code)) return '北交所 30cm'
   if (x.status !== 'watch' && x.status !== 'confirm') return '未入强势候选'
   /* 已封板 / 贴涨停的票直接排除：提醒时已经买不进 */
   if (x.sealed) return '已封板 / 买不进'
@@ -4412,7 +4422,7 @@ function buildAuctionAlerts(payload) {
     `盘前高置信只认：竞价确认、板块三关通过、基因 ≥${ALERT_HIGH_MIN_GENE}、涨幅 ≤${ALERT_HIGH_MAX_PCT}%、竞价额 ≥ 昨日成交 ${ALERT_HIGH_MIN_AMOUNT_RATIO}%、预警分 ≥${ALERT_HIGH_SCORE}，且没有防核按钮 / 核按钮风险；这是更严的规则层，不是历史准确率。`
   )
   notes.push('同一代码每天最多弹一次；推荐与预警时间保存在浏览器本地，刷新页面不会清空。')
-  notes.push('剔除科创板 688/689、创业板 300/301 的 20cm。')
+  notes.push('剔除科创板 688/689、创业板 300/301 的 20cm 与北交所 4/8/92 的 30cm。')
   notes.push(
     '预警是条件触发，不是买入指令；封板后自动移出推荐榜，只能排队观察；催化未核验或板块三关未过只按观察展示。'
   )
@@ -4761,7 +4771,7 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
     '盘后只留最强 3 只，按隔夜分排序；严格候选不足 3 只就空着，不用弱票凑数。',
     '今日一字 / 秒板不进隔夜三强：次日只能看竞价换手，不给舒服区间就不挂。',
     'T+1 早封 1–2 板只用公开 T1 选股口径做观察：1–2 板、10:30 前首封、0 炸板、封单 ≥0.5%、换手 1.5–10%、流通 10–300 亿、同板块 ≥2 家；不占三强名额，不计推荐胜率。',
-    '剔除科创板 688/689、创业板 300/301 的 20cm；它们不进入隔夜推荐与准备池，避免和 10cm 打板纪律混用。',
+    '剔除科创板 688/689、创业板 300/301 的 20cm 与北交所 4/8/92 的 30cm；它们不进入隔夜推荐与准备池，避免和 10cm 打板纪律混用。',
     '竞价高开 1%–4% 才执行；高开超过 6% 放弃，低开超过 -2% 放弃。',
     '单票 ≤ 10%，隔夜总仓 ≤ 30%；次日竞价不及预期先撤单，不摊低成本。',
     '所有价格都是条件区间，不是预测；跳空、滑点、停牌都可能让计划失效。'
@@ -4797,7 +4807,7 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
       mode.note,
       '“隔夜单”是高风险计划：本页只提供条件与纪律，不保证成交价，也不保证次日溢价。',
       '准备池按节点、情绪适配、连板高度、流通市值、弱转强、封板质量与历史画像综合排序；未满足三关 + 情绪 + 画像 + 节点的，只进观察池。',
-      '20cm（科创板 688/689、创业板 300/301）已从推荐、准备池与观察池剔除；涨停统计和复盘事实仍保留。',
+      '20cm（科创板 688/689、创业板 300/301）与北交所 4/8/92 的 30cm 已从推荐、准备池与观察池剔除；涨停统计和复盘事实仍保留。',
       '节点票模型参考公开的情绪周期、空间板、弱转强、中小流通盘与连板晋级思路；没有可验证的高胜率开源短线项目，分数是过滤器不是胜率。',
       '历史画像来自样本统计，不是准确率；样本外失效、风格切换都可能导致亏损。'
     ],

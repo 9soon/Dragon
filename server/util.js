@@ -207,6 +207,11 @@ function is20cmCode(code) {
   return /^(300|301|688|689)/.test(String(code || ''))
 }
 
+/* 北交所 30cm：4/8 开头与 920 新代码；不进主板推荐、榜单与预警，只保留在涨停统计 */
+function isBseCode(code) {
+  return /^(4|8|92)/.test(String(code || ''))
+}
+
 module.exports = {
   UA,
   requestRaw,
@@ -229,5 +234,6 @@ module.exports = {
   num,
   safeDivide,
   stripLevel,
-  is20cmCode
+  is20cmCode,
+  isBseCode
 }

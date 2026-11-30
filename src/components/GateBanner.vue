@@ -29,8 +29,10 @@ const score = computed(() => (props.sentiment ? props.sentiment.score : '--'))
         <div class="gate-label">
           {{ gate.label }}
           <small>{{ gate.key === 'ready' ? 'DATA READY' : gate.key === 'defend' ? 'DEFEND' : 'NO MAINLINE' }}</small>
+          <span v-if="gate.provisional" class="gate-live">盘中未定稿</span>
         </div>
         <p class="gate-detail">{{ gate.detail }}</p>
+        <p v-if="gate.provisional && gate.note" class="gate-provisional">{{ gate.note }}</p>
       </div>
       <div class="gate-side">
         <div class="gate-seal">{{ mark }}</div>
