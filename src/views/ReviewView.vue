@@ -202,6 +202,16 @@ const onGatesLine = computed(() => {
   }`
 })
 
+const recTail = computed(() => (recAudit.value && recAudit.value.tail) || null)
+const tailWindow = computed(() => (recTail.value && recTail.value.window) || {})
+const tailStats = computed(() => (recTail.value && recTail.value.summary) || {})
+const tailDays = computed(() => (recTail.value && recTail.value.days) || [])
+const tailDaysShown = computed(() => tailDays.value.slice(0, 4))
+const tailShareText = computed(
+  () => (recTail.value && recTail.value.share && recTail.value.share.text) || ''
+)
+const tailShareState = ref('')
+
 const ON_TRIGGER_LABELS = {
   lowOpen: '低开 <-2%',
   flatOpen: '平开 -2~1%',
@@ -215,6 +225,21 @@ function onTriggerLabel(row) {
   if (row.status === 'pending') return '待次日'
   if (row.status === 'noKline' || row.status === 'badBar') return '数据缺失'
   return ON_TRIGGER_LABELS[row.trigger] || '待核对'
+}
+
+const TAIL_TRIGGER_LABELS = {
+  lowOpen: '低开 <-2%',
+  flatOpen: '平开 -2~1%',
+  trigger: '触发 1–4%',
+  highChase: '高开 4–5%',
+  abandonGap: '放弃 >5%',
+  unknown: '待核对'
+}
+
+function tailTriggerLabel(row) {
+  if (row.status === 'pending') return '待次日'
+  if (row.status === 'noKline' || row.status === 'badBar') return '数据缺失'
+  return TAIL_TRIGGER_LABELS[row.trigger] || '待核对'
 }
 
 function visibleOnRows(day) {
@@ -256,6 +281,15 @@ async function copyOvernightShare() {
   shareState.value = ok ? '已复制，可直接分享' : '复制失败，请长按选择文本'
   setTimeout(() => {
     shareState.value = ''
+  }, 2200)
+}
+
+async function copyTailShare() {
+  if (!tailShareText.value) return
+  const ok = await writeClipboard(tailShareText.value)
+  tailShareState.value = ok ? '已复制，可直接分享' : '复制失败，请长按选择文本'
+  setTimeout(() => {
+    tailShareState.value = ''
   }, 2200)
 }
 
@@ -608,6 +642,13 @@ function tierTone(v) {
             <span>{{ onStrict.wins || 0 }} 胜 / {{ onStrict.triggered || 0 }}</span>
           </div>
           <div class="rec-stat">
+            <small>次日收涨率</small>
+            <b :class="onStrict.closeWinRate == null ? 'is-flat' : onStrict.closeWinRate >= 50 ? 'is-up' : 'is-down'">
+              {{ onStrict.closeWinRate != null ? onStrict.closeWinRate + '%' : '--' }}
+            </b>
+            <span>{{ onStrict.closeWins || 0 }} / {{ onStrict.evaluated || 0 }} 只</span>
+          </div>
+          <div class="rec-stat">
             <small>触发均收益</small>
             <b :class="retTone(onStrict.avgRet)">{{ signed(onStrict.avgRet) }}</b>
             <span>开盘→收盘</span>
@@ -635,25 +676,29 @@ function tierTone(v) {
 
         <div class="on-cohorts">
           <span v-if="onStandby.samples">
-            候选未执行（情绪未确认）：核对 {{ onStandby.evaluated || 0 }} · 触发
+            候选未执行（情绪未确认）：核对 {{ onStandby.evaluated || 0 }} · 次日收涨
+            {{ onStandby.closeWins || 0 }}/{{ onStandby.evaluated || 0 }} · 触发
             {{ onStandby.triggered || 0 }}<template v-if="onStandby.winRate != null">
               · 胜率 {{ onStandby.winRate }}%</template
             >
           </span>
           <span>
-            准备池对照（不推荐）：核对 {{ onPrep.evaluated || 0 }} · 触发
+            准备池对照（不推荐）：核对 {{ onPrep.evaluated || 0 }} · 次日收涨
+            {{ onPrep.closeWins || 0 }}/{{ onPrep.evaluated || 0 }} · 触发
             {{ onPrep.triggered || 0 }}<template v-if="onPrep.winRate != null">
               · 胜率 {{ onPrep.winRate }}%</template
             >
           </span>
           <span>
-            观察池对照（不推荐）：核对 {{ onWatch.evaluated || 0 }} · 触发
+            观察池对照（不推荐）：核对 {{ onWatch.evaluated || 0 }} · 次日收涨
+            {{ onWatch.closeWins || 0 }}/{{ onWatch.evaluated || 0 }} · 触发
             {{ onWatch.triggered || 0 }}<template v-if="onWatch.winRate != null">
               · 胜率 {{ onWatch.winRate }}%</template
             >
           </span>
           <span v-if="onT1.samples">
-            T+1 早封 1–2 板（只观察）：核对 {{ onT1.evaluated || 0 }} · 触发
+            T+1 早封 1–2 板（只观察）：核对 {{ onT1.evaluated || 0 }} · 次日收涨
+            {{ onT1.closeWins || 0 }}/{{ onT1.evaluated || 0 }} · 触发
             {{ onT1.triggered || 0 }}<template v-if="onT1.winRate != null">
               · 胜率 {{ onT1.winRate }}%</template
             >
@@ -766,6 +811,7 @@ function tierTone(v) {
               <span>{{ row.lbc }} 板</span>
               <span v-if="row.score != null">隔夜分 {{ row.score }}</span>
               <span :class="retTone(row.gap)">缺口 {{ signed(row.gap) }}</span>
+              <span :class="retTone(row.closeRet)">次日 {{ signed(row.closeRet) }}</span>
               <span :class="retTone(row.dayRet)">开→收 {{ signed(row.dayRet) }}</span>
               <span class="rec-trigger" :class="{ 'is-hit': row.trigger === 'trigger' }">
                 {{ onTriggerLabel(row) }}
@@ -870,6 +916,128 @@ function tierTone(v) {
                 ? '实时尾盘榜在「竞价 / 盘中」页；这里只展示已落盘的留痕。'
                 : '只筛今天没涨停、仍在中低位、收盘走强且板块有涨停核心的票；没有就空着，不把尾盘超预期混进隔夜三强。'
             }}
+          </p>
+        </div>
+
+        <div v-if="recTail" class="on-days tail-ledger">
+          <div class="on-days-head">
+            <b>尾盘台账 · 次日核对</b>
+            <span>近 {{ tailWindow.days || 0 }} 个留痕日 · 次日真实日线</span>
+          </div>
+
+          <div class="rec-stats">
+            <div class="rec-stat">
+              <small>尾盘记录</small>
+              <b>{{ tailStats.samples || 0 }}</b>
+              <span>已核对 {{ tailStats.evaluated || 0 }}</span>
+            </div>
+            <div class="rec-stat">
+              <small>次日收涨率</small>
+              <b
+                :class="
+                  tailStats.closeWinRate == null
+                    ? 'is-flat'
+                    : tailStats.closeWinRate >= 50
+                      ? 'is-up'
+                      : 'is-down'
+                "
+              >
+                {{ tailStats.closeWinRate != null ? tailStats.closeWinRate + '%' : '--' }}
+              </b>
+              <span>{{ tailStats.closeWins || 0 }} / {{ tailStats.evaluated || 0 }} 只</span>
+            </div>
+            <div class="rec-stat">
+              <small>触发买点</small>
+              <b>{{ tailStats.triggered || 0 }}</b>
+              <span>竞价 +1%–4%</span>
+            </div>
+            <div class="rec-stat">
+              <small>触发胜率</small>
+              <b
+                :class="
+                  tailStats.winRate == null
+                    ? 'is-flat'
+                    : tailStats.winRate >= 50
+                      ? 'is-up'
+                      : 'is-down'
+                "
+              >
+                {{ tailStats.winRate != null ? tailStats.winRate + '%' : '--' }}
+              </b>
+              <span>{{ tailStats.wins || 0 }} 胜 / {{ tailStats.triggered || 0 }}</span>
+            </div>
+            <div class="rec-stat">
+              <small>次日均涨跌</small>
+              <b :class="retTone(tailStats.avgCloseRet)">{{ signed(tailStats.avgCloseRet) }}</b>
+              <span>留痕收盘 → 次日收盘</span>
+            </div>
+            <div class="rec-stat">
+              <small>触板率</small>
+              <b>{{ tailStats.touched || 0 }}</b>
+              <span>{{ tailStats.evaluated || 0 }} 只已核对</span>
+            </div>
+          </div>
+
+          <p class="rec-caveat">
+            <template v-if="!tailStats.evaluated">
+              还没有完成次日核对的尾盘样本；15:00 收盘留痕后，次日收盘用真实日线核对。
+            </template>
+            <template v-else-if="tailStats.evaluated < 5">
+              已核对 {{ tailStats.evaluated }} 只尾盘样本，少于 5 只只看方向，不能当稳定胜率。
+            </template>
+            <template v-else>
+              次日收涨率按留痕日收盘 → 次日收盘统计；触发胜率只算竞价高开 1%–4% 的样本，不按事后最优价成交。
+            </template>
+          </p>
+
+          <div v-for="day in tailDaysShown" :key="'tail-ledger-' + day.date" class="rec-day">
+            <div class="rec-day-head">
+              <b>{{ shortDate(day.date) }}</b>
+              <span class="chip chip--dim">{{ day.statusLabel || '尾盘留痕' }}</span>
+              <span class="rec-day-stat">
+                核对 {{ day.stats.evaluated }}/{{ day.stats.samples }}
+              </span>
+            </div>
+            <div
+              v-for="row in day.rows"
+              :key="'tail-row-' + day.date + row.code"
+              class="rec-row"
+            >
+              <b>{{ row.name }}</b>
+              <span class="rec-code">{{ row.code }}</span>
+              <span v-if="row.score != null">预期分 {{ row.score }}</span>
+              <span :class="retTone(row.gap)">缺口 {{ signed(row.gap) }}</span>
+              <span :class="retTone(row.closeRet)">次日 {{ signed(row.closeRet) }}</span>
+              <span :class="retTone(row.dayRet)">开→收 {{ signed(row.dayRet) }}</span>
+              <span
+                class="rec-trigger"
+                :class="{ 'is-hit': row.trigger === 'trigger' }"
+              >
+                {{ tailTriggerLabel(row) }}
+              </span>
+              <span v-if="row.promoted" class="chip chip--red">涨停</span>
+              <span v-else-if="row.touchedLimit" class="chip chip--warn">触板未封</span>
+            </div>
+            <p v-if="!day.rows.length" class="on-obs-line">当天没有尾盘留痕。</p>
+          </div>
+          <div v-if="!tailDaysShown.length" class="on-obs-line">
+            还没有尾盘台账；14:30–15:00 收盘留痕后开始记录。
+          </div>
+
+          <div v-if="tailShareText" class="on-share">
+            <div class="on-share-head">
+              <b>分享口径</b>
+              <button class="on-share-btn" type="button" @click="copyTailShare">
+                {{ tailShareState || '复制尾盘台账' }}
+              </button>
+            </div>
+            <pre>{{ tailShareText }}</pre>
+          </div>
+
+          <p class="rec-note">
+            尾盘台账只记录 14:30–15:00 收盘留痕的未涨停中低位收强票，与隔夜三强分开，不进入条件单。
+            次日竞价高开 +1%–4% 才算触发观察，高开 &gt;5% 或低开 &lt;-2% 放弃；次日收涨率只衡量方向，
+            不假设一定买得到。只保留主板票，样本少于 5 只只看方向，不补造历史。
           </p>
         </div>
 

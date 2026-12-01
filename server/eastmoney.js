@@ -483,29 +483,67 @@ async function tencentQuotes(secids) {
   return task
 }
 
+async function fetchTencentBars(sym, limit) {
+  /* 台账核对必须用不复权价：次日缺口是相对“当时看到的收盘价”，
+   * 复权价会在除权日把历史价整体改写，导致缺口与开→收全部失真 */
+  const url =
+    `https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param=${sym},day,,,${limit}`
+  const buf = await requestRaw(url, { timeout: 10000, referer: 'https://gu.qq.com/' })
+  const text = buf.toString('utf8').trim()
+  const json = JSON.parse(text)
+  const d = (json && json.data && json.data[sym]) || {}
+  const rows = d.day || d.qfqday || []
+  if (!Array.isArray(rows)) return []
+  return rows
+    .map((row) => ({
+      date: String(row[0] || '').replace(/-/g, ''),
+      open: num(row[1], null),
+      close: num(row[2], null),
+      high: num(row[3], null),
+      low: num(row[4], null),
+      volume: num(row[5], null)
+    }))
+    .filter((x) => x.date && x.open != null && x.close != null)
+}
+
+/* 腾讯 K 线偶尔 501 / 被限流，东财日线同口径兜底；两边都失败才抛错，避免把空数组缓存 6 小时 */
+async function fetchEastmoneyBars(secid, limit) {
+  const url =
+    `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${secid}` +
+    '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56' +
+    `&klt=101&fqt=0&end=20500101&lmt=${limit}`
+  const json = await emFetch(url, { timeout: 10000, referer: 'https://quote.eastmoney.com/' })
+  const rows = json && json.data && json.data.klines
+  if (!Array.isArray(rows)) return []
+  return rows
+    .map((line) => {
+      const cols = String(line || '').split(',')
+      return {
+        date: String(cols[0] || '').replace(/-/g, ''),
+        open: num(cols[1], null),
+        close: num(cols[2], null),
+        high: num(cols[3], null),
+        low: num(cols[4], null),
+        volume: num(cols[5], null)
+      }
+    })
+    .filter((x) => x.date && x.open != null && x.close != null)
+}
+
 async function tencentKline(secid, limit = 160) {
   if (!/^\d{1,2}\.\d{6}$/.test(String(secid || ''))) return []
   return cached(`kline:${secid}:${limit}`, 1000 * 60 * 60 * 6, async () => {
     const sym = tencentSymbol(secid)
-    if (!sym) return []
-    const url =
-      `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${sym},day,,,${limit},qfq`
-    const buf = await requestRaw(url, { timeout: 10000, referer: 'https://gu.qq.com/' })
-    const text = buf.toString('utf8').trim()
-    const json = JSON.parse(text)
-    const d = (json && json.data && json.data[sym]) || {}
-    const rows = d.qfqday || d.day || []
-    if (!Array.isArray(rows)) return []
+    let rows = []
+    if (sym) {
+      try {
+        rows = await fetchTencentBars(sym, limit)
+      } catch (err) {
+        rows = []
+      }
+    }
+    if (!rows.length) rows = await fetchEastmoneyBars(secid, limit)
     return rows
-      .map((row) => ({
-        date: String(row[0] || '').replace(/-/g, ''),
-        open: num(row[1], null),
-        close: num(row[2], null),
-        high: num(row[3], null),
-        low: num(row[4], null),
-        volume: num(row[5], null)
-      }))
-      .filter((x) => x.date && x.open != null && x.close != null)
   })
 }
 

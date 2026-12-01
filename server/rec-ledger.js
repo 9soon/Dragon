@@ -12,7 +12,15 @@
 const fs = require('fs')
 const path = require('path')
 
-const { beijingNow, dateStamp, marketStatus, round, num } = require('./util')
+const {
+  beijingNow,
+  dateStamp,
+  marketStatus,
+  round,
+  num,
+  is20cmCode,
+  isBseCode
+} = require('./util')
 const { tencentKline } = require('./eastmoney')
 const { limitRatioFor } = require('./gene')
 
@@ -46,6 +54,16 @@ const GAP_LABELS = {
   trigger: '触发 1–4%',
   highChase: '高开 4–6%',
   abandonGap: '放弃 >6%',
+  unknown: '待核对'
+}
+
+/* 尾盘超预期是独立口径：高开 1%–4% 才观察，>5% 视为预期差已兑现 */
+const TAIL_GAP_LABELS = {
+  lowOpen: '低开 <-2%',
+  flatOpen: '平开 -2~1%',
+  trigger: '触发 1–4%',
+  highChase: '高开 4–5%',
+  abandonGap: '放弃 >5%',
   unknown: '待核对'
 }
 
@@ -90,6 +108,8 @@ function secidOf(code) {
 function itemFromPlan(item, source, rank) {
   const code = String((item && item.code) || '')
   if (!/^\d{6}$/.test(code)) return null
+  /* 双创 20cm 与北交所 30cm 不进主板推荐台账 */
+  if (is20cmCode(code) || isBseCode(code)) return null
   return {
     code,
     name: String((item && item.name) || ''),
@@ -142,6 +162,8 @@ function mergeItem(map, item, source, rank) {
 function normalizeOvernightItem(item, cohort, rank) {
   const code = String((item && item.code) || '')
   if (!/^\d{6}$/.test(code)) return null
+  /* 双创 20cm 与北交所 30cm 不进主板推荐台账 */
+  if (is20cmCode(code) || isBseCode(code)) return null
   return {
     code,
     name: String((item && item.name) || ''),
@@ -226,6 +248,74 @@ function buildOvernightRecord(dashboard) {
   }
 }
 
+/* ------------------------------------------------------------------ *
+ * 尾盘台账：14:30–15:00 收盘留痕的“未涨停中低位收强”观察票
+ * 与隔夜三强完全分开；只在收盘留痕（mode=closed 或已收盘重建）时写入
+ * ------------------------------------------------------------------ */
+
+function normalizeTailItem(item, rank) {
+  const code = String((item && item.code) || '')
+  if (!/^\d{6}$/.test(code)) return null
+  if (is20cmCode(code) || isBseCode(code)) return null
+  return {
+    cohort: 'tail',
+    rank: num(item && item.rank, rank) || rank,
+    code,
+    name: String((item && item.name) || ''),
+    sector: (item && item.sector) || null,
+    close: num(item && item.price, null),
+    pct: num(item && item.pct, null),
+    score: num(item && item.score, null),
+    geneScore: num(item && item.geneScore, null),
+    nodeScore: num(item && item.nodeScore, null),
+    sectorHeat: num(item && item.sectorHeat, null),
+    sectorSealCount: num(item && item.sectorSealCount, 0),
+    gapToLimit: num(item && item.gapToLimit, null),
+    limitUp: num(item && item.limitUp, null),
+    recommendTime: (item && item.recommendTime) || null,
+    lastSeenTime: (item && item.lastSeenTime) || null,
+    tags: Array.isArray(item && item.tags) ? item.tags.slice(0, 5) : []
+  }
+}
+
+function buildTailRecord(dashboard) {
+  const tail = dashboard && dashboard.tailBrief
+  if (!tail) return null
+  const items = Array.isArray(tail.items) ? tail.items : []
+  if (!items.length) return null
+  const date = String(dashboard.tradeDate || '')
+  const today = dateStamp(beijingNow())
+  const marketKey = dashboard.market && dashboard.market.key
+  /* 只有跨日或已收盘才留痕；盘中 14:30 前的实时榜不写台账 */
+  if (!(date < today || marketKey === 'closed')) return null
+  const list = []
+  const seen = new Set()
+  items.forEach((item, i) => {
+    const next = normalizeTailItem(item, i + 1)
+    if (!next || seen.has(next.code)) return
+    seen.add(next.code)
+    list.push(next)
+  })
+  if (!list.length) return null
+  return {
+    final: true,
+    mode: tail.mode || 'closed',
+    asOf: tail.updatedAt || dashboard.serverTime || null,
+    generatedAt: new Date().toISOString(),
+    status: tail.status || 'closed',
+    statusLabel: tail.statusLabel || '尾盘留痕',
+    reason: tail.reason || '',
+    plan: {
+      triggerLow: 1,
+      triggerHigh: 4,
+      cancelAbove: 5,
+      abandonBelow: -2,
+      minAuctionRatio: 3
+    },
+    items: list
+  }
+}
+
 function gateRecord(dashboard) {
   const gate = dashboard && dashboard.gate
   if (!gate) return null
@@ -260,6 +350,7 @@ function gateRecord(dashboard) {
 function hasContent(day) {
   if (!day) return false
   if (Array.isArray(day.items) && day.items.length) return true
+  if (day.tail && Array.isArray(day.tail.items) && day.tail.items.length) return true
   const ov = day.overnight
   if (!ov) return false
   return OVERNIGHT_COHORTS.some((c) => Array.isArray(ov[c.field]) && ov[c.field].length)
@@ -287,6 +378,11 @@ function daySignature(day) {
       hotScore: x.hotScore,
       sources: x.sources,
       sourceRanks: x.sourceRanks
+    })),
+    tail: ((day.tail && day.tail.items) || []).map((x) => ({
+      code: x.code,
+      score: x.score,
+      close: x.close
     }))
   })
 }
@@ -301,6 +397,7 @@ function recordRecommendations(dashboard) {
   const final = date < today || marketKey === 'closed'
   const action = (plan && plan.action) || {}
   const overnight = buildOvernightRecord(dashboard)
+  const tail = buildTailRecord(dashboard)
   const gate = gateRecord(dashboard)
   const itemsMap = new Map()
 
@@ -336,6 +433,11 @@ function recordRecommendations(dashboard) {
       existed.overnight = overnight
       dirty = true
     }
+    /* 尾盘留痕在 15:00 后才冻结；允许在复盘定稿后补挂一次 */
+    if (tail && !existed.tail) {
+      existed.tail = tail
+      dirty = true
+    }
     if (gate && !existed.gate) {
       existed.gate = gate
       dirty = true
@@ -365,7 +467,7 @@ function recordRecommendations(dashboard) {
   if (!items.length) {
     if (!final) return existed || null
     const existedItems = existed && Array.isArray(existed.items) ? existed.items : []
-    if (!existedItems.length && !overnight) return existed || null
+    if (!existedItems.length && !overnight && !tail) return existed || null
     const closedDay = {
       ...(existed || {}),
       date,
@@ -377,6 +479,7 @@ function recordRecommendations(dashboard) {
       action: existed ? existed.action : null,
       items: existedItems,
       overnight: overnight || (existed && existed.overnight) || null,
+      tail: tail || (existed && existed.tail) || null,
       gate: gate || (existed && existed.gate) || null
     }
     store.days[date] = closedDay
@@ -403,6 +506,7 @@ function recordRecommendations(dashboard) {
     },
     items,
     overnight: overnight || (existed && existed.overnight) || null,
+    tail: tail || (existed && existed.tail) || null,
     gate: gate || (existed && existed.gate) || null
   }
   const signature = daySignature(day)
@@ -465,6 +569,7 @@ function summarize(rows) {
   const evaluated = rows.filter((x) => x.status === 'evaluated')
   const triggered = evaluated.filter((x) => x.trigger === 'trigger')
   const wins = triggered.filter((x) => x.dayRet > 0)
+  const closeWins = evaluated.filter((x) => x.closeRet > 0)
   const promoted = evaluated.filter((x) => x.promoted)
   const touched = evaluated.filter((x) => x.touchedLimit)
   return {
@@ -476,6 +581,13 @@ function summarize(rows) {
     winRate: triggered.length ? round((wins.length / triggered.length) * 100, 1) : null,
     avgRet: triggered.length
       ? round(avgOf(triggered.map((x) => x.dayRet)), 2)
+      : null,
+    closeWins: closeWins.length,
+    closeWinRate: evaluated.length
+      ? round((closeWins.length / evaluated.length) * 100, 1)
+      : null,
+    avgCloseRet: evaluated.length
+      ? round(avgOf(evaluated.map((x) => x.closeRet)), 2)
       : null,
     avgGap: evaluated.length ? round(avgOf(evaluated.map((x) => x.gap)), 2) : null,
     promoted: promoted.length,
@@ -505,6 +617,16 @@ function overnightTriggerOf(gap) {
   if (gap < 1) return 'flatOpen'
   if (gap <= 4) return 'trigger'
   if (gap <= 6) return 'highChase'
+  return 'abandonGap'
+}
+
+/* 尾盘超预期的执行口径：高开 1%–4% 观察，>5% 视为已兑现，<-2% 放弃 */
+function tailTriggerOf(gap) {
+  if (!Number.isFinite(gap)) return 'unknown'
+  if (gap < -2) return 'lowOpen'
+  if (gap < 1) return 'flatOpen'
+  if (gap <= 4) return 'trigger'
+  if (gap <= 5) return 'highChase'
   return 'abandonGap'
 }
 
@@ -567,6 +689,8 @@ function evaluateRowBase(day, item, klines, today, marketClosed) {
 async function evaluateDay(day, klines, today, marketClosed) {
   const rows = []
   for (const item of day.items || []) {
+    /* 旧台账可能残留北交所 / 20cm 样本，核对时一并剔除 */
+    if (!item || is20cmCode(item.code) || isBseCode(item.code)) continue
     const row = evaluateRowBase(day, item, klines, today, marketClosed)
     row.sources = item.sources
     row.sourceRanks = item.sourceRanks
@@ -593,6 +717,8 @@ function evaluateOvernightDay(day, klines, today, marketClosed) {
   const rows = []
   for (const cohort of OVERNIGHT_COHORTS) {
     for (const item of ov[cohort.field] || []) {
+      /* 旧台账可能残留北交所 / 20cm 样本，核对时一并剔除，不重写历史 */
+      if (!item || is20cmCode(item.code) || isBseCode(item.code)) continue
       const row = evaluateRowBase(day, item, klines, today, marketClosed)
       row.cohort = cohort.key
       row.cohortLabel = cohort.label
@@ -617,6 +743,37 @@ function evaluateOvernightDay(day, klines, today, marketClosed) {
     statusLabel: ov.statusLabel || '',
     reason: ov.reason || '',
     dataReady: ov.dataReady || 0,
+    rows
+  }
+}
+
+function evaluateTailDay(day, klines, today, marketClosed) {
+  const tail = day.tail
+  if (!tail || !Array.isArray(tail.items) || !tail.items.length) return null
+  const rows = []
+  for (const item of tail.items) {
+    if (!item || is20cmCode(item.code) || isBseCode(item.code)) continue
+    const row = evaluateRowBase(day, item, klines, today, marketClosed)
+    row.cohort = 'tail'
+    row.cohortLabel = '尾盘超预期'
+    row.actionable = false
+    row.score = item.score
+    row.geneScore = item.geneScore
+    row.nodeScore = item.nodeScore
+    row.sectorHeat = item.sectorHeat
+    row.sectorSealCount = item.sectorSealCount
+    row.rank = item.rank
+    row.recommendTime = item.recommendTime
+    row.tags = item.tags
+    row.trigger = row.status === 'evaluated' ? tailTriggerOf(row.gap) : 'unknown'
+    rows.push(row)
+  }
+  return {
+    date: day.date,
+    asOf: tail.asOf || day.asOf,
+    status: tail.status || '',
+    statusLabel: tail.statusLabel || '',
+    reason: tail.reason || '',
     rows
   }
 }
@@ -774,10 +931,17 @@ function signedPct(v) {
   return `${v > 0 ? '+' : ''}${v}%`
 }
 
+function closeRateText(s) {
+  if (!s || !s.evaluated) return '--'
+  return `${s.closeWinRate}%（${s.closeWins}/${s.evaluated}）`
+}
+
 function buildOvernightShare({ window, strict, standby, prep, watch, t1, learning, days }) {
   const lines = [`龙脉隔夜台账 · 近 ${window.days} 个定稿日`]
   lines.push(
-    `严格三强：记录 ${strict.samples} · 已核对 ${strict.evaluated} · 触发 ${strict.triggered} · 胜率 ${
+    `严格三强：记录 ${strict.samples} · 已核对 ${strict.evaluated} · 次日收涨 ${closeRateText(
+      strict
+    )} · 触发 ${strict.triggered} · 触发胜率 ${
       strict.winRate == null ? '--' : `${strict.winRate}%`
     } · 开→收 ${signedPct(strict.avgRet)} · 晋级率 ${
       strict.promoRate == null ? '--' : `${strict.promoRate}%`
@@ -785,28 +949,36 @@ function buildOvernightShare({ window, strict, standby, prep, watch, t1, learnin
   )
   if (standby.samples) {
     lines.push(
-      `候选未执行（情绪未确认）：已核对 ${standby.evaluated} · 触发 ${standby.triggered} · 胜率 ${
+      `候选未执行（情绪未确认）：已核对 ${standby.evaluated} · 次日收涨 ${closeRateText(
+        standby
+      )} · 触发 ${standby.triggered} · 胜率 ${
         standby.winRate == null ? '--' : `${standby.winRate}%`
       } · 开→收 ${signedPct(standby.avgRet)}`
     )
   }
   if (prep.samples) {
     lines.push(
-      `准备池对照（不推荐）：已核对 ${prep.evaluated} · 触发 ${prep.triggered} · 胜率 ${
+      `准备池对照（不推荐）：已核对 ${prep.evaluated} · 次日收涨 ${closeRateText(
+        prep
+      )} · 触发 ${prep.triggered} · 胜率 ${
         prep.winRate == null ? '--' : `${prep.winRate}%`
       } · 开→收 ${signedPct(prep.avgRet)}`
     )
   }
   if (watch.samples) {
     lines.push(
-      `观察池对照（不推荐）：已核对 ${watch.evaluated} · 触发 ${watch.triggered} · 胜率 ${
+      `观察池对照（不推荐）：已核对 ${watch.evaluated} · 次日收涨 ${closeRateText(
+        watch
+      )} · 触发 ${watch.triggered} · 胜率 ${
         watch.winRate == null ? '--' : `${watch.winRate}%`
       } · 开→收 ${signedPct(watch.avgRet)}`
     )
   }
   if (t1.samples) {
     lines.push(
-      `T+1 早封 1–2 板（只观察）：已核对 ${t1.evaluated} · 触发 ${t1.triggered} · 胜率 ${
+      `T+1 早封 1–2 板（只观察）：已核对 ${t1.evaluated} · 次日收涨 ${closeRateText(
+        t1
+      )} · 触发 ${t1.triggered} · 胜率 ${
         t1.winRate == null ? '--' : `${t1.winRate}%`
       } · 开→收 ${signedPct(t1.avgRet)} · 晋级率 ${
         t1.promoRate == null ? '--' : `${t1.promoRate}%`
@@ -832,6 +1004,42 @@ function buildOvernightShare({ window, strict, standby, prep, watch, t1, learnin
   if (learning.notes.length) lines.push(`学习：${learning.notes[0]}`)
   lines.push('次日真实日线核对 · 样本不足只作方向 · 不补造历史')
   return { title: '龙脉隔夜台账', text: lines.join('\n') }
+}
+
+function buildTailShare({ window, summary, days }) {
+  const lines = [`龙脉尾盘台账 · 近 ${window.days} 个留痕日`]
+  lines.push(
+    `尾盘超预期：记录 ${summary.samples} · 已核对 ${summary.evaluated} · 次日收涨 ${closeRateText(
+      summary
+    )} · 触发 ${summary.triggered} · 触发胜率 ${
+      summary.winRate == null ? '--' : `${summary.winRate}%`
+    } · 触发开→收 ${signedPct(summary.avgRet)} · 次日均涨跌 ${signedPct(
+      summary.avgCloseRet
+    )} · 触板 ${summary.touched}/${summary.evaluated}`
+  )
+  const latestDays = (days || []).slice(0, 3)
+  for (const day of latestDays) {
+    const label = `${day.date.slice(4, 6)}-${day.date.slice(6, 8)}`
+    lines.push(`${label} 留痕：${day.names.join('、') || '0 只'}`)
+    for (const row of day.rows) {
+      if (row.status !== 'evaluated') {
+        lines.push(`  ${row.name} 待次日核对`)
+        continue
+      }
+      const flags = []
+      if (row.promoted) flags.push('涨停')
+      else if (row.touchedLimit) flags.push('触板未封')
+      lines.push(
+        `  ${row.name} 缺口 ${signedPct(row.gap)} · 次日 ${signedPct(
+          row.closeRet
+        )} · 开→收 ${signedPct(row.dayRet)} · ${
+          TAIL_GAP_LABELS[row.trigger] || '待核对'
+        }${flags.length ? ` · ${flags.join('、')}` : ''}`
+      )
+    }
+  }
+  lines.push('次日真实日线核对 · 只作观察 · 不补造历史')
+  return { title: '龙脉尾盘台账', text: lines.join('\n') }
 }
 
 function summarizeGates(days) {
@@ -877,6 +1085,9 @@ async function buildRecAudit({ days = 10 } = {}) {
   const codes = new Set()
   for (const d of selected) {
     for (const x of d.items || []) codes.add(x.code)
+    if (d.tail && Array.isArray(d.tail.items)) {
+      for (const x of d.tail.items) codes.add(x.code)
+    }
     const ov = d.overnight
     if (ov) {
       for (const cohort of OVERNIGHT_COHORTS) {
@@ -896,10 +1107,13 @@ async function buildRecAudit({ days = 10 } = {}) {
 
   const dayResults = []
   const overnightDayResults = []
+  const tailDayResults = []
   for (const day of selected) {
     dayResults.push(await evaluateDay(day, klines, today, marketClosed))
     const ovDay = evaluateOvernightDay(day, klines, today, marketClosed)
     if (ovDay) overnightDayResults.push(ovDay)
+    const tailDay = evaluateTailDay(day, klines, today, marketClosed)
+    if (tailDay) tailDayResults.push(tailDay)
   }
   const rows = dayResults.flatMap((d) => d.rows)
   const actionableRows = rows.filter((x) => x.actionable)
@@ -983,6 +1197,41 @@ async function buildRecAudit({ days = 10 } = {}) {
     ]
   }
 
+  const tailRows = tailDayResults.flatMap((d) => d.rows)
+  const tailSummary = summarize(tailRows)
+  const tailDays = tailDayResults.map((d) => ({
+    date: d.date,
+    status: d.status,
+    statusLabel: d.statusLabel,
+    reason: d.reason,
+    names: d.rows.map((x) => x.name),
+    stats: summarize(d.rows),
+    rows: d.rows
+  }))
+  const tailWindow = {
+    days: tailDayResults.length,
+    from: tailDayResults.length
+      ? tailDayResults[tailDayResults.length - 1].date
+      : null,
+    to: tailDayResults.length ? tailDayResults[0].date : null
+  }
+  const tail = {
+    window: tailWindow,
+    summary: tailSummary,
+    days: tailDays,
+    share: buildTailShare({
+      window: tailWindow,
+      summary: tailSummary,
+      days: tailDays
+    }),
+    notes: [
+      '尾盘台账只记录 14:30–15:00 收盘留痕的“未涨停中低位收强”观察票；它不是隔夜三强，也不进入条件单草稿。',
+      '次日核对：竞价高开 1%–4% 才算触发观察，>5% 视为预期差已兑现，<-2% 放弃；触发胜率按开盘→收盘统计。',
+      '次日收涨率 = 次日收盘价高于留痕日收盘价的比例，只衡量方向，不假设一定买得到。',
+      '只保留主板票，20cm 与北交所不进尾盘台账；样本少于 5 只只看方向，不补造历史。'
+    ]
+  }
+
   return {
     ok: true,
     generatedAt: new Date().toISOString(),
@@ -1003,6 +1252,7 @@ async function buildRecAudit({ days = 10 } = {}) {
     triggers,
     gates: summarizeGates(selected),
     overnight,
+    tail,
     days: dayResults.map((d) => ({
       date: d.date,
       asOf: d.asOf,
@@ -1022,6 +1272,8 @@ async function buildRecAudit({ days = 10 } = {}) {
         actionable: !!day.actionable,
         action: day.action,
         items: Array.isArray(day.items) ? day.items.length : 0,
+        tail:
+          day.tail && Array.isArray(day.tail.items) ? day.tail.items.length : 0,
         overnight: ov
           ? {
               status: ov.status,
@@ -1038,12 +1290,14 @@ async function buildRecAudit({ days = 10 } = {}) {
       date: d.date,
       asOf: d.asOf,
       action: d.action,
-      items: Array.isArray(d.items) ? d.items.length : 0
+      items: Array.isArray(d.items) ? d.items.length : 0,
+      tail: d.tail && Array.isArray(d.tail.items) ? d.tail.items.length : 0
     })),
     notes: [
       '样本只包含复盘里明确给出的“明日连板晋级榜 / 明日打板待选”，以及盘后定稿的隔夜三强；首页观察池、准备池与预警不计入可执行胜率。',
+      '尾盘超预期单列台账：14:30–15:00 留痕的未涨停中低位收强票，次日竞价 +1%–4% 才算触发，>5% 或 <-2% 放弃；它不是隔夜三强，不计入隔夜推荐胜率。',
       '结果按次日真实日线核对：竞价缺口 +1%–3%（首板 +1%–4%）为触发买点，开盘→收盘为当日收益；缺口 >5%/6% 或 < -2% 视为未触发，不马后炮按最优价成交。',
-      '胜率只在“触发买点”的样本里统计；样本少于 5 只时只能看方向，不能当稳定胜率。',
+      '胜率只在“触发买点”的样本里统计；“次日收涨率”按次日收盘 vs 留痕日收盘统计，只衡量方向，不假设一定买到。',
       '盘中快照未在收盘后定稿的日子不进入统计；台账从功能上线开始积累，不补造历史。'
     ]
   }
