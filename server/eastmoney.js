@@ -60,10 +60,10 @@ const POOL_PAGE_SIZE = 1000
 const POOL_TOPUP_SIZES = [500, 300, 200]
 const POOL_MAX_PAGES = 4
 
-async function fetchPoolPage(action, date, pageIndex, pageSize = POOL_PAGE_SIZE) {
+async function fetchPoolPage(action, date, pageIndex, pageSize = POOL_PAGE_SIZE, sort = 'fbt%3Aasc') {
   const url =
     `https://push2ex.eastmoney.com/${action}?ut=${UT_POOL}&dpt=wz.ztzt` +
-    `&Pageindex=${pageIndex}&pagesize=${pageSize}&sort=fbt%3Aasc&date=${date}&_=${Date.now()}`
+    `&Pageindex=${pageIndex}&pagesize=${pageSize}&sort=${sort}&date=${date}&_=${Date.now()}`
   const json = await fetchJson(url, { timeout: 12000 })
   if (!json || json.rc !== 0 || !json.data) {
     return { total: 0, list: [], qdate: '' }
@@ -81,13 +81,16 @@ async function getPool(date, kind = 'zt') {
   return cached(`pool:${kind}:${date}`, ttl, async () => {
     const action =
       kind === 'zb' ? 'getTopicZBPool' : kind === 'dt' ? 'getTopicDTPool' : 'getTopicZTPool'
+    /* 跌停池不认 fbt（首次封板时间）排序：带 fbt:asc 时 tc 有值但 pool 返回空，
+       导致情绪里的跌停数、复盘跌停榜、跌停反包弱转强全部缺失。跌停池固定用 fund:asc。 */
+    const sort = kind === 'dt' ? 'fund%3Aasc' : 'fbt%3Aasc'
     /* 东方财富涨停池在涨停家数较多时会截断 / 重复：11-27 实际 417 家，
        pagesize=300 只回 300 家；单页 1000 又会因排序并列漏掉部分代码。
        先取 1000 条，再按 tc 用 500 / 200 的页大小补取，按代码去重。 */
     const poolMap = new Map()
     let total = 0
     let qdate = ''
-    const first = await fetchPoolPage(action, date, 0, POOL_PAGE_SIZE)
+    const first = await fetchPoolPage(action, date, 0, POOL_PAGE_SIZE, sort)
     total = Math.max(total, first.total)
     qdate = first.qdate || qdate
     for (const x of first.list) poolMap.set(String(x.c || ''), x)
@@ -96,7 +99,7 @@ async function getPool(date, kind = 'zt') {
       for (const size of POOL_TOPUP_SIZES) {
         if (poolMap.size >= total) break
         for (let page = 0; page < POOL_MAX_PAGES && poolMap.size < total; page++) {
-          const next = await fetchPoolPage(action, date, page, size)
+          const next = await fetchPoolPage(action, date, page, size, sort)
           total = Math.max(total, next.total)
           qdate = next.qdate || qdate
           for (const x of next.list) poolMap.set(String(x.c || ''), x)

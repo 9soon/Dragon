@@ -1190,12 +1190,24 @@ function buildReview({ sentiment, pool, blowPool, downPool, sectors, prevPool, q
         riskLabel
       }
     })
-  const downTop = downPool.slice(0, 5).map((s) => ({
-    code: s.code,
-    name: s.name,
-    sector: s.sector,
-    pct: round(s.pct, 2)
-  }))
+  const prevBoardMap = new Map((prevPool || []).map((s) => [s.code, s]))
+  const downTop = (downPool || [])
+    .slice()
+    .map((s) => {
+      const p = prevBoardMap.get(s.code)
+      return { ...s, prevLbc: p ? Math.max(1, p.lbc || 1) : 0 }
+    })
+    /* 老龙退位优先：昨日涨停今日跌停（尤其昨日连板）排在最前，其余按今日成交额。 */
+    .sort((a, b) => b.prevLbc - a.prevLbc || (b.amount || 0) - (a.amount || 0))
+    .slice(0, 5)
+    .map((s) => ({
+      code: s.code,
+      name: s.name,
+      sector: s.sector,
+      pct: round(s.pct, 2),
+      prevLbc: s.prevLbc,
+      amountYi: s.amount ? round(s.amount / 1e8, 1) : null
+    }))
   const distribution = sectors
     .slice()
     .sort((a, b) => b.todayCount - a.todayCount || b.heat - a.heat)

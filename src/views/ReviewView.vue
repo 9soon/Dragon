@@ -1781,6 +1781,7 @@ function tierTone(v) {
         <div v-for="item in down" :key="item.code" class="list-row">
           <span class="nm">{{ item.name }}</span>
           <span class="sub">{{ item.sector }}</span>
+          <em v-if="item.prevLbc" class="down-tag">昨{{ item.prevLbc }}板</em>
           <span class="pct is-down">{{ fmtPct(item.pct) }}</span>
         </div>
       </div>
