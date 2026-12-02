@@ -212,6 +212,12 @@ const tailShareText = computed(
 )
 const tailShareState = ref('')
 
+const recReversal = computed(() => (recAudit.value && recAudit.value.reversal) || null)
+const rvWindow = computed(() => (recReversal.value && recReversal.value.window) || {})
+const rvStats = computed(() => (recReversal.value && recReversal.value.summary) || {})
+const rvDays = computed(() => (recReversal.value && recReversal.value.days) || [])
+const rvDaysShown = computed(() => rvDays.value.slice(0, 4))
+
 const ON_TRIGGER_LABELS = {
   lowOpen: '低开 <-2%',
   flatOpen: '平开 -2~1%',
@@ -240,6 +246,19 @@ function tailTriggerLabel(row) {
   if (row.status === 'pending') return '待次日'
   if (row.status === 'noKline' || row.status === 'badBar') return '数据缺失'
   return TAIL_TRIGGER_LABELS[row.trigger] || '待核对'
+}
+
+const RV_TRIGGER_LABELS = {
+  belowEntry: '缺口 <2%',
+  trigger: '触发 2–7%',
+  aboveEntry: '高开 >7%',
+  unknown: '待核对'
+}
+
+function rvTriggerLabel(row) {
+  if (row.status === 'pending') return '待次日'
+  if (row.status === 'noKline' || row.status === 'badBar') return '数据缺失'
+  return RV_TRIGGER_LABELS[row.trigger] || '待核对'
 }
 
 function visibleOnRows(day) {
@@ -1038,6 +1057,119 @@ function tierTone(v) {
             尾盘台账只记录 14:30–15:00 收盘留痕的未涨停中低位收强票，与隔夜三强分开，不进入条件单。
             次日竞价高开 +1%–4% 才算触发观察，高开 &gt;5% 或低开 &lt;-2% 放弃；次日收涨率只衡量方向，
             不假设一定买得到。只保留主板票，样本少于 5 只只看方向，不补造历史。
+          </p>
+        </div>
+
+        <div v-if="recReversal" class="on-days tail-ledger">
+          <div class="on-days-head">
+            <b>竞价反包台账 · 次日核对</b>
+            <span>近 {{ rvWindow.days || 0 }} 个留痕日 · 9:20–9:25 实际弹出</span>
+          </div>
+
+          <div class="rec-stats">
+            <div class="rec-stat">
+              <small>反包预警</small>
+              <b>{{ rvStats.samples || 0 }}</b>
+              <span>已核对 {{ rvStats.evaluated || 0 }}</span>
+            </div>
+            <div class="rec-stat">
+              <small>次日收涨率</small>
+              <b
+                :class="
+                  rvStats.closeWinRate == null
+                    ? 'is-flat'
+                    : rvStats.closeWinRate >= 50
+                      ? 'is-up'
+                      : 'is-down'
+                "
+              >
+                {{ rvStats.closeWinRate != null ? rvStats.closeWinRate + '%' : '--' }}
+              </b>
+              <span>{{ rvStats.closeWins || 0 }} / {{ rvStats.evaluated || 0 }} 只</span>
+            </div>
+            <div class="rec-stat">
+              <small>触发观察</small>
+              <b>{{ rvStats.triggered || 0 }}</b>
+              <span>缺口 +2%–7%</span>
+            </div>
+            <div class="rec-stat">
+              <small>触发胜率</small>
+              <b
+                :class="
+                  rvStats.winRate == null
+                    ? 'is-flat'
+                    : rvStats.winRate >= 50
+                      ? 'is-up'
+                      : 'is-down'
+                "
+              >
+                {{ rvStats.winRate != null ? rvStats.winRate + '%' : '--' }}
+              </b>
+              <span>{{ rvStats.wins || 0 }} 胜 / {{ rvStats.triggered || 0 }}</span>
+            </div>
+            <div class="rec-stat">
+              <small>次日均涨跌</small>
+              <b :class="retTone(rvStats.avgCloseRet)">{{ signed(rvStats.avgCloseRet) }}</b>
+              <span>留痕日收盘 → 次日收盘</span>
+            </div>
+            <div class="rec-stat">
+              <small>触板率</small>
+              <b>{{ rvStats.touched || 0 }}</b>
+              <span>{{ rvStats.evaluated || 0 }} 只已核对</span>
+            </div>
+          </div>
+
+          <p class="rec-caveat">
+            <template v-if="!rvStats.evaluated">
+              还没有完成次日核对的竞价反包样本；只有 9:20–9:25 真正弹过预警的票才落台账。
+            </template>
+            <template v-else-if="rvStats.evaluated < 5">
+              已核对 {{ rvStats.evaluated }} 只反包样本，少于 5 只只看方向，不能当稳定胜率。
+            </template>
+            <template v-else>
+              触发观察只算次日缺口 2%–7% 的样本；缺口 &lt;2% 视为没走出来，&gt;7% 视为预期差已兑现不追。
+            </template>
+          </p>
+
+          <div v-for="day in rvDaysShown" :key="'rv-ledger-' + day.date" class="rec-day">
+            <div class="rec-day-head">
+              <b>{{ shortDate(day.date) }}</b>
+              <span class="chip chip--red">{{ day.statusLabel || '竞价反包' }}</span>
+              <span class="rec-day-stat">
+                核对 {{ day.stats.evaluated }}/{{ day.stats.samples }}
+              </span>
+            </div>
+            <div
+              v-for="row in day.rows"
+              :key="'rv-row-' + day.date + row.code"
+              class="rec-row"
+            >
+              <b>{{ row.name }}</b>
+              <span class="rec-code">{{ row.code }}</span>
+              <span v-if="row.alertScore != null">反包分 {{ row.alertScore }}</span>
+              <span v-if="row.pathLabel" class="rec-path">{{ row.pathLabel }}</span>
+              <span :class="retTone(row.gap)">缺口 {{ signed(row.gap) }}</span>
+              <span :class="retTone(row.closeRet)">次日 {{ signed(row.closeRet) }}</span>
+              <span :class="retTone(row.dayRet)">开→收 {{ signed(row.dayRet) }}</span>
+              <span
+                class="rec-trigger"
+                :class="{ 'is-hit': row.trigger === 'trigger' }"
+              >
+                {{ rvTriggerLabel(row) }}
+              </span>
+              <span v-if="row.promoted" class="chip chip--red">涨停</span>
+              <span v-else-if="row.touchedLimit" class="chip chip--warn">触板未封</span>
+            </div>
+            <p v-if="!day.rows.length" class="on-obs-line">当天没有反包预警留痕。</p>
+          </div>
+          <div v-if="!rvDaysShown.length" class="on-obs-line">
+            还没有竞价反包台账；9:20–9:25 弹出“水下弱转强”预警后开始记录。
+          </div>
+
+          <p class="rec-note">
+            反包台账只记录 9:20–9:25 不可撤单阶段实际弹出的“水下弱转强”预警；9:15–9:20
+            可撤单阶段只记路径、不弹窗也不落样本。它与隔夜三强、尾盘超预期完全分开，
+            只验证竞价路径是否兑现，不是推荐，不进入条件单；样本少于 5 只只看方向，不补造历史。
           </p>
         </div>
 

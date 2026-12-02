@@ -58,6 +58,7 @@ const {
   publicCalibration
 } = require('./calibration')
 const { recordRecommendations, getRecAudit } = require('./rec-ledger')
+const { ensureReversalWatch } = require('./reversal-watch')
 
 const PORT = Number(process.env.PORT || 8787)
 const DIST = path.join(__dirname, '..', 'dist')
@@ -1066,6 +1067,8 @@ server.listen(PORT, '0.0.0.0', () => {
     try {
       await getDashboard({ force: true })
       console.log(`[rec-ledger] ${key} 收盘定稿完成`)
+      /* 顺带预建明天的反包观察池；页面没开也能备好 */
+      await ensureReversalWatch(key, bj)
     } catch (err) {
       console.error('[rec-ledger] 收盘定稿失败', err && err.message)
     }

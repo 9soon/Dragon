@@ -316,6 +316,70 @@ function buildTailRecord(dashboard) {
   }
 }
 
+/* ------------------------------------------------------------------ *
+ * 竞价反包台账：9:20–9:25 实际弹出的“水下弱转强”预警
+ * 记在 sourceDate（昨日大跌那天）名下；次日真实日线核对：
+ * 缺口≈9:25 撮合价，开→收是当日收益。
+ * 与严格三强完全分开，不进入推荐胜率。
+ * ------------------------------------------------------------------ */
+
+function recordReversalSignals({ sourceDate, tradeDate, items } = {}) {
+  const date = String(sourceDate || '')
+  if (!/^\d{8}$/.test(date)) return null
+  const list = Array.isArray(items) ? items : []
+  if (!list.length) return null
+  const store = loadStore()
+  let day = store.days[date]
+  if (!day) {
+    day = {
+      date,
+      asOf: null,
+      generatedAt: new Date().toISOString(),
+      final: true,
+      finalizedAt: new Date().toISOString(),
+      actionable: false,
+      action: null,
+      items: [],
+      overnight: null,
+      tail: null,
+      gate: null,
+      reversal: []
+    }
+    store.days[date] = day
+  }
+  if (!Array.isArray(day.reversal)) day.reversal = []
+  const seen = new Set(day.reversal.map((x) => x && x.code))
+  let dirty = false
+  list.forEach((item, i) => {
+    const code = String((item && item.code) || '')
+    if (!/^\d{6}$/.test(code) || seen.has(code)) return
+    if (is20cmCode(code) || isBseCode(code)) return
+    seen.add(code)
+    day.reversal.push({
+      cohort: 'reversal',
+      rank: i + 1,
+      code,
+      name: String(item.name || ''),
+      sector: item.sector || null,
+      alertScore: num(item.alertScore, null),
+      geneScore: num(item.geneScore, null),
+      pct: num(item.pct, null),
+      prevPct: num(item.prevPct, null),
+      runPct: num(item.runPct, null),
+      ztCount: num(item.ztCount, 0),
+      pathLabel: item.pathLabel || '',
+      recommendTime: item.recommendTime || null,
+      tradeDate: tradeDate || null
+    })
+    dirty = true
+  })
+  if (!dirty) return day
+  store.updatedAt = new Date().toISOString()
+  saveStore(store)
+  auditCache = null
+  return day
+}
+
 function gateRecord(dashboard) {
   const gate = dashboard && dashboard.gate
   if (!gate) return null
@@ -351,6 +415,7 @@ function hasContent(day) {
   if (!day) return false
   if (Array.isArray(day.items) && day.items.length) return true
   if (day.tail && Array.isArray(day.tail.items) && day.tail.items.length) return true
+  if (Array.isArray(day.reversal) && day.reversal.length) return true
   const ov = day.overnight
   if (!ov) return false
   return OVERNIGHT_COHORTS.some((c) => Array.isArray(ov[c.field]) && ov[c.field].length)
@@ -383,6 +448,11 @@ function daySignature(day) {
       code: x.code,
       score: x.score,
       close: x.close
+    })),
+    reversal: (day.reversal || []).map((x) => ({
+      code: x.code,
+      alertScore: x.alertScore,
+      recommendTime: x.recommendTime
     }))
   })
 }
@@ -480,7 +550,8 @@ function recordRecommendations(dashboard) {
       items: existedItems,
       overnight: overnight || (existed && existed.overnight) || null,
       tail: tail || (existed && existed.tail) || null,
-      gate: gate || (existed && existed.gate) || null
+      gate: gate || (existed && existed.gate) || null,
+      reversal: (existed && existed.reversal) || null
     }
     store.days[date] = closedDay
     store.updatedAt = new Date().toISOString()
@@ -507,7 +578,8 @@ function recordRecommendations(dashboard) {
     items,
     overnight: overnight || (existed && existed.overnight) || null,
     tail: tail || (existed && existed.tail) || null,
-    gate: gate || (existed && existed.gate) || null
+    gate: gate || (existed && existed.gate) || null,
+    reversal: (existed && existed.reversal) || null
   }
   const signature = daySignature(day)
   if (existed && signature === lastSignature) return existed
@@ -628,6 +700,15 @@ function tailTriggerOf(gap) {
   if (gap <= 4) return 'trigger'
   if (gap <= 5) return 'highChase'
   return 'abandonGap'
+}
+
+/* 竞价反包的执行口径：预警本身要求竞价 +2%–7%，
+ * 所以缺口落在这个区间才视为按预警价成交，低于 2% 或高于 7% 不算触发 */
+function reversalTriggerOf(gap) {
+  if (!Number.isFinite(gap)) return 'unknown'
+  if (gap < 2) return 'belowEntry'
+  if (gap <= 7) return 'trigger'
+  return 'aboveEntry'
 }
 
 function nextBarAfter(bars, day) {
@@ -774,6 +855,34 @@ function evaluateTailDay(day, klines, today, marketClosed) {
     status: tail.status || '',
     statusLabel: tail.statusLabel || '',
     reason: tail.reason || '',
+    rows
+  }
+}
+
+function evaluateReversalDay(day, klines, today, marketClosed) {
+  const list = Array.isArray(day.reversal) ? day.reversal : []
+  if (!list.length) return null
+  const rows = []
+  for (const item of list) {
+    if (!item || is20cmCode(item.code) || isBseCode(item.code)) continue
+    const row = evaluateRowBase(day, item, klines, today, marketClosed)
+    row.cohort = 'reversal'
+    row.cohortLabel = '竞价反包'
+    row.actionable = false
+    row.alertScore = item.alertScore
+    row.geneScore = item.geneScore
+    row.prevPct = item.prevPct
+    row.runPct = item.runPct
+    row.ztCount = item.ztCount
+    row.pathLabel = item.pathLabel
+    row.recommendTime = item.recommendTime
+    row.rank = item.rank
+    row.trigger = row.status === 'evaluated' ? reversalTriggerOf(row.gap) : 'unknown'
+    rows.push(row)
+  }
+  return {
+    date: day.date,
+    statusLabel: '竞价反包',
     rows
   }
 }
@@ -1088,6 +1197,9 @@ async function buildRecAudit({ days = 10 } = {}) {
     if (d.tail && Array.isArray(d.tail.items)) {
       for (const x of d.tail.items) codes.add(x.code)
     }
+    if (Array.isArray(d.reversal)) {
+      for (const x of d.reversal) codes.add(x.code)
+    }
     const ov = d.overnight
     if (ov) {
       for (const cohort of OVERNIGHT_COHORTS) {
@@ -1108,12 +1220,15 @@ async function buildRecAudit({ days = 10 } = {}) {
   const dayResults = []
   const overnightDayResults = []
   const tailDayResults = []
+  const reversalDayResults = []
   for (const day of selected) {
     dayResults.push(await evaluateDay(day, klines, today, marketClosed))
     const ovDay = evaluateOvernightDay(day, klines, today, marketClosed)
     if (ovDay) overnightDayResults.push(ovDay)
     const tailDay = evaluateTailDay(day, klines, today, marketClosed)
     if (tailDay) tailDayResults.push(tailDay)
+    const reversalDay = evaluateReversalDay(day, klines, today, marketClosed)
+    if (reversalDay) reversalDayResults.push(reversalDay)
   }
   const rows = dayResults.flatMap((d) => d.rows)
   const actionableRows = rows.filter((x) => x.actionable)
@@ -1232,6 +1347,34 @@ async function buildRecAudit({ days = 10 } = {}) {
     ]
   }
 
+  const reversalRows = reversalDayResults.flatMap((d) => d.rows)
+  const reversalSummary = summarize(reversalRows)
+  const reversalDays = reversalDayResults.map((d) => ({
+    date: d.date,
+    statusLabel: d.statusLabel,
+    names: d.rows.map((x) => x.name),
+    stats: summarize(d.rows),
+    rows: d.rows
+  }))
+  const reversalWindow = {
+    days: reversalDayResults.length,
+    from: reversalDayResults.length
+      ? reversalDayResults[reversalDayResults.length - 1].date
+      : null,
+    to: reversalDayResults.length ? reversalDayResults[0].date : null
+  }
+  const reversal = {
+    window: reversalWindow,
+    summary: reversalSummary,
+    days: reversalDays,
+    notes: [
+      '竞价反包台账只记录 9:20–9:25 不可撤单阶段实际弹出的“水下弱转强”预警；9:15–9:20 可撤单阶段只观察，不落样本。',
+      '次日核对：缺口 2%–7% 算触发观察，<2% 视为没走出来放弃，>7% 视为预期差已兑现不追；触发胜率按开盘→收盘统计。',
+      '缺口用次日真实日线开盘价近似 9:25 撮合价；这里衡量的是“预警方向是否兑现”，不假设一定买得到。',
+      '反包票不在昨日涨停池，缺封板质量，只作观察 / 试错，不进入隔夜三强与推荐胜率；样本少于 5 只只看方向，不补造历史。'
+    ]
+  }
+
   return {
     ok: true,
     generatedAt: new Date().toISOString(),
@@ -1253,6 +1396,7 @@ async function buildRecAudit({ days = 10 } = {}) {
     gates: summarizeGates(selected),
     overnight,
     tail,
+    reversal,
     days: dayResults.map((d) => ({
       date: d.date,
       asOf: d.asOf,
@@ -1274,6 +1418,7 @@ async function buildRecAudit({ days = 10 } = {}) {
         items: Array.isArray(day.items) ? day.items.length : 0,
         tail:
           day.tail && Array.isArray(day.tail.items) ? day.tail.items.length : 0,
+        reversal: Array.isArray(day.reversal) ? day.reversal.length : 0,
         overnight: ov
           ? {
               status: ov.status,
@@ -1291,11 +1436,13 @@ async function buildRecAudit({ days = 10 } = {}) {
       asOf: d.asOf,
       action: d.action,
       items: Array.isArray(d.items) ? d.items.length : 0,
-      tail: d.tail && Array.isArray(d.tail.items) ? d.tail.items.length : 0
+      tail: d.tail && Array.isArray(d.tail.items) ? d.tail.items.length : 0,
+      reversal: Array.isArray(d.reversal) ? d.reversal.length : 0
     })),
     notes: [
       '样本只包含复盘里明确给出的“明日连板晋级榜 / 明日打板待选”，以及盘后定稿的隔夜三强；首页观察池、准备池与预警不计入可执行胜率。',
       '尾盘超预期单列台账：14:30–15:00 留痕的未涨停中低位收强票，次日竞价 +1%–4% 才算触发，>5% 或 <-2% 放弃；它不是隔夜三强，不计入隔夜推荐胜率。',
+      '竞价反包单列台账：9:20–9:25 实际弹出的“水下弱转强”预警，次日缺口 2%–7% 算触发观察，<2% 或 >7% 不计胜率；只验证竞价路径，不是推荐。',
       '结果按次日真实日线核对：竞价缺口 +1%–3%（首板 +1%–4%）为触发买点，开盘→收盘为当日收益；缺口 >5%/6% 或 < -2% 视为未触发，不马后炮按最优价成交。',
       '胜率只在“触发买点”的样本里统计；“次日收涨率”按次日收盘 vs 留痕日收盘统计，只衡量方向，不假设一定买到。',
       '盘中快照未在收盘后定稿的日子不进入统计；台账从功能上线开始积累，不补造历史。'
@@ -1321,6 +1468,7 @@ function peekRecAuditCache() {
 
 module.exports = {
   recordRecommendations,
+  recordReversalSignals,
   buildRecAudit,
   getRecAudit,
   peekRecAuditCache

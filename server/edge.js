@@ -33,6 +33,13 @@ const {
   is20cmCode,
   isBseCode
 } = require('./util')
+const { recordAuctionPath, getAuctionPath, pathSnapshot } = require('./auction-path')
+const {
+  getReversalWatch,
+  peekReversalWatch,
+  ensureReversalWatch
+} = require('./reversal-watch')
+const { recordReversalSignals } = require('./rec-ledger')
 const {
   peekPromotionCalibration,
   publicCalibration,
@@ -2736,6 +2743,20 @@ function buildPreview(dashboard, profile) {
   })
 }
 
+/* 把 9:15–9:30 的路径压成一句人话；说“9:15”必须有 9:15 的样本，否则用实际记录时间 */
+function auctionPathLabel(p) {
+  if (!p) return ''
+  const sign = (v) => `${v > 0 ? '+' : ''}${round(v, 2)}%`
+  if (p.weakToStrong) {
+    return `${p.minAt} 最低 ${sign(p.minPct)} → 现在 ${sign(p.lastPct)}，拉升 ${round(p.pull, 1)} 点`
+  }
+  if (p.underwater) {
+    const move = p.pull >= 0 ? `回升 ${round(p.pull, 1)} 点` : `仍低 ${round(-p.pull, 1)} 点`
+    return `${p.minAt} 最低 ${sign(p.minPct)} → 现在 ${sign(p.lastPct)}，${move}`
+  }
+  return `${p.firstAt} 起 ${sign(p.firstPct)} → 现在 ${sign(p.lastPct)}`
+}
+
 async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
   const market = marketStatus(now)
   const stage = auctionStage(market)
@@ -2748,6 +2769,10 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     (dashboard.sectors && dashboard.sectors.all ? dashboard.sectors.all : []).map((s) => [s.key, s])
   )
   const sectorList = (dashboard.sectors && dashboard.sectors.all) || []
+  const todayStamp = dateStamp(now)
+  /* 收盘后顺带预建明天的反包观察池；不阻塞当前看板 */
+  ensureReversalWatch(todayStamp, now)
+  const reversalPeek = peekReversalWatch()
 
   if (!stage.active) {
     return {
@@ -2772,10 +2797,23 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
       candidates: [],
       alertBoard: [],
       alertBoardReady: false,
+      reversalBoard: [],
+      reversalWatch: reversalPeek
+        ? {
+            sourceDate: reversalPeek.sourceDate,
+            sourceDateLabel: normalizeDateLabel(reversalPeek.sourceDate),
+            builtAt: new Date(reversalPeek.builtAt).toISOString(),
+            count: reversalPeek.items.length,
+            items: reversalPeek.items.slice(0, 6)
+          }
+        : null,
       tail: tailBoardFromSnapshot(latest ? latest.date : dashboard.tradeDate, market),
       preview: buildPreview(dashboard, profile),
       notes: [
         stage.note,
+        reversalPeek
+          ? `反包观察池（${normalizeDateLabel(reversalPeek.sourceDate)} 收盘）已备 ${reversalPeek.items.length} 只：昨日跌 ≥5% 且前 10 日有涨幅 / 涨停；下一场竞价只跟踪“9:15 水下、随后拉红”的弱转强，不直接算推荐。`
+          : '反包观察池尚未备好：服务需要在交易日 15:00 后运行过收盘定稿（或页面打开过），次日竞价才能按路径跟踪；没有缓存不会事后补算。',
         '非交易时段不计算竞价 / 盘中分，避免把历史涨幅伪装成实时强度。',
         '下方准备池按节点、情绪、连板高度、流通市值、弱转强与封板质量选最强 5 只，用于下一场竞价前准备。',
         '准备池与竞价榜剔除科创板 688/689、创业板 300/301 的 20cm 与北交所 4/8/92 的 30cm；不是没有行情，而是不进入本工具的推荐口径。',
@@ -2975,8 +3013,63 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     }
   }
 
+  /* 反包观察池：昨日大跌、前期有涨幅 / 涨停的票，今天竞价只看路径确认。
+   * 它们不在昨日涨停池，不能走 auctionHard 确认层，但可以单独进“竞价反包”预警。
+   * 池子必须在收盘后预建；没有缓存就不硬凑，页面上明确空着。 */
+  const reversal = getReversalWatch(todayStamp)
+  if (reversal) {
+    for (const item of reversal.items) {
+      if (!item || !/^\d{6}$/.test(item.code)) continue
+      if (is20cmCode(item.code) || isBseCode(item.code)) continue
+      const sector = matchSectorLoose(item.sector)
+      const prevAmount = item.amount != null ? item.amount : null
+      const existing = map.get(item.code)
+      if (existing) {
+        existing.reversalWatch = true
+        existing.prevPct = item.prevPct
+        existing.runPct = item.runPct
+        existing.ztCount = item.ztCount
+        if (existing.prevAmount == null) existing.prevAmount = prevAmount
+        continue
+      }
+      map.set(item.code, {
+        code: item.code,
+        secid: item.secid || `${/^6/.test(item.code) ? 1 : 0}.${item.code}`,
+        name: item.name || item.code,
+        industry: item.sector || '',
+        sector: sector ? sector.name : item.sector || '未分类',
+        sectorKey: sector ? sector.key : null,
+        lbc: 0,
+        price: null,
+        turnover: item.turnover,
+        amount: null,
+        prevAmount,
+        floatCap: item.floatCap,
+        sealRatio: 0,
+        sealFund: 0,
+        firstSeal: 0,
+        firstSealLabel: '--:--',
+        blowCount: 0,
+        ztDays: 0,
+        fromPool: false,
+        scanned: false,
+        reversalWatch: true,
+        prevPct: item.prevPct,
+        runPct: item.runPct,
+        ztCount: item.ztCount,
+        sectorRef: sector,
+        sectorHeat: sector ? sector.heat : null,
+        sectorGroup: sector ? sector.group : null,
+        sectorReady: !!(sector && sector.dataReady),
+        sectorTodayCount: sector ? sector.todayCount : null,
+        sectorPrevCount: sector ? sector.prevCount : null
+      })
+    }
+  }
+
   /* 盘中 / 竞价定稿需要涨停价与买一量，腾讯五档随批次合并；其它阶段用轻量行情 */
   const needSeal = !!stage.intraday || stage.key === 'final'
+  const tradeDate = latest ? latest.date : dashboard.tradeDate
   const list = Array.from(map.values())
   const quoteResult = await batchQuotes(list.map((x) => x.secid), { seal: needSeal })
   const qMap = new Map((quoteResult.items || []).map((q) => [q.code, q]))
@@ -3026,6 +3119,9 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     })
   }
 
+  /* 9:15–9:30 路径留痕：试撮 / 锁定 / 定稿每轮记一次，盘中不记 */
+  recordAuctionPath(tradeDate, live, stage)
+
   const sectorLiveStrong = new Map()
   for (const c of live) {
     const hot = stage.intraday ? c.pct != null && c.pct >= 5 : c.pct != null && c.pct >= 2
@@ -3041,6 +3137,8 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     if (is20cmCode(c.code) || isBseCode(c.code)) continue
     if (c.pct == null) continue
     const pct = c.pct
+    const pathInfo = stage.intraday ? null : getAuctionPath(tradeDate, c.code)
+    const pathLabel = pathInfo ? auctionPathLabel(pathInfo) : ''
     const limitPct = limitRatioFor(c.code) * 100
     const gapToLimit = round(limitPct - pct, 2)
     const nearLimit = gapToLimit <= 1.2 && gapToLimit >= -0.6
@@ -3167,6 +3265,14 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     if (c.fromPool) {
       reasons.push(`昨日 ${c.lbc} 板 · ${c.firstSealLabel} 首封 · 封单 ${round(c.sealRatio, 2)}%`)
     }
+    if (pathInfo && pathInfo.weakToStrong) reasons.push(`竞价路径：${pathLabel}`)
+    if (c.reversalWatch) {
+      reasons.push(
+        `昨日 ${c.prevPct != null ? `${c.prevPct > 0 ? '+' : ''}${round(c.prevPct, 2)}%` : '大跌砸盘'} · 前 10 日 ${
+          c.runPct != null ? `${c.runPct > 0 ? '+' : ''}${round(c.runPct, 1)}%` : '--'
+        }${c.ztCount ? ` / ${c.ztCount} 次涨停` : ''}`
+      )
+    }
     if (liveStrong >= 2) {
       reasons.push(
         `同板块 ${liveStrong} 只${stage.intraday ? '涨幅居前且成交超千万' : '竞价额超千万且高开 2% 以上'}`
@@ -3205,6 +3311,10 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     if (c.lbc >= 5) risks.push('高位股，分歧时波动放大')
     if (c.blowCount > 0) risks.push(`昨日炸板 ${c.blowCount} 次`)
     if (!c.fromPool) risks.push('非涨停池成员，缺少昨日封板质量数据')
+    if (c.reversalWatch) risks.push('反包票不在昨日涨停池，缺封板质量，只按观察处理')
+    if (pathInfo && pathInfo.underwater && !pathInfo.weakToStrong) {
+      risks.push('竞价曾在水下，尚未完成弱转强')
+    }
     risks.push(...(node.risks || []).slice(0, 1))
     risks.push(...(gene.risks || []).slice(0, 2))
 
@@ -3222,6 +3332,9 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     if (nuclear.level === 'high') tags.push('三板组高危')
     else if (nuclear.level === 'mid') tags.push('防核按钮')
     if (c.sectorReady) tags.push('三关通过')
+    if (pathInfo && pathInfo.weakToStrong) tags.push('水下弱转强')
+    else if (pathInfo && pathInfo.underwater) tags.push('竞价水下')
+    if (c.reversalWatch) tags.push('反包观察池')
     if (!c.fromPool) tags.push(c.scanned ? '全市场扫描' : '非涨停池')
     if (weak && weak.score >= 66) tags.push(weak.label)
     if (node.score >= 55 && node.label !== '低位跟随' && node.label !== '无高度') {
@@ -3243,6 +3356,12 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
       fromPool: c.fromPool,
       scanned: !!c.scanned,
       tailScan: !!c.tailScan,
+      reversalWatch: !!c.reversalWatch,
+      prevPct: c.prevPct == null ? null : c.prevPct,
+      runPct: c.runPct == null ? null : c.runPct,
+      ztCount: c.ztCount == null ? null : c.ztCount,
+      path: pathInfo,
+      pathLabel,
       price: c.price,
       open: c.open,
       high: c.high,
@@ -3295,13 +3414,15 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
       factors: gene.factors,
       why: gene.why,
       fit: gene.fit,
-      source: c.fromPool
-        ? stage.intraday
-          ? '今日涨停池'
-          : '昨日涨停池'
-        : c.scanned
-          ? '全市场扫描'
-          : '主线领涨股'
+      source: c.reversalWatch
+        ? '反包观察池'
+        : c.fromPool
+          ? stage.intraday
+            ? '今日涨停池'
+            : '昨日涨停池'
+          : c.scanned
+            ? '全市场扫描'
+            : '主线领涨股'
     })
   }
 
@@ -3315,9 +3436,21 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     .map((x, i) => ({ ...x, rank: i + 1 }))
   const strongCount = top.filter((x) => x.status === 'confirm').length
   const watchCount = top.filter((x) => x.status === 'watch').length
-  const tradeDate = latest ? latest.date : dashboard.tradeDate
   /* 预警榜不看综合分前五：只看“未封板、还能买”的合格票，按预警分从强到弱 */
   const alertBoard = buildAlertBoard(primaryStrong, { stage, tradeDate, now })
+  const reversalBoard = buildReversalBoard(primaryStrong, { stage, tradeDate, now, alertBoard })
+  /* 实际弹出的竞价反包预警落台账，按昨日大跌那天归档，次日用真实日线核对 */
+  if (reversal && reversalBoard.length) {
+    try {
+      recordReversalSignals({
+        sourceDate: reversal.sourceDate,
+        tradeDate,
+        items: reversalBoard
+      })
+    } catch (err) {
+      console.warn('[rec-ledger] 竞价反包留痕失败：', err.message)
+    }
+  }
   const alertFunnel = buildAlertFunnel(primaryStrong, alertBoard, { stage })
   const tailBoard = buildTailBoard(strong, { market, stage, tradeDate, now })
   const alertBoardReady =
@@ -3326,6 +3459,7 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     persistAlertDiagnostics({
       alertFunnel,
       alertBoard,
+      reversalBoard,
       stage,
       tradeDate,
       boardReady: alertBoardReady
@@ -3391,6 +3525,15 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     watchCount,
     candidates: top,
     alertBoard,
+    reversalBoard,
+    reversalWatch: reversal
+      ? {
+          sourceDate: reversal.sourceDate,
+          sourceDateLabel: normalizeDateLabel(reversal.sourceDate),
+          count: reversal.items.length
+        }
+      : null,
+    pathStats: stage.intraday ? null : pathSnapshot(tradeDate),
     alertFunnel,
     alertBoardReady,
     tail: tailBoard,
@@ -3419,6 +3562,19 @@ const ALERT_MIN_GAP = 0.3
 const ALERT_MAX_ITEMS = 1
 const ALERT_BOARD_SIZE = 3
 const ALERT_STAGE_KEYS = ['locked', 'final', 'intraday']
+
+/* 竞价反包：昨日大跌、前期强，今天 9:15 水下 → 9:25 拉红。
+ * 独立名额、独立门槛：这些票不在昨日涨停池，不能混进严格三关确认。 */
+const REVERSAL_BOARD_SIZE = 2
+const REVERSAL_SCORE_THRESHOLD = 66
+const REVERSAL_MIN_GENE = 50
+const REVERSAL_MIN_PCT = 2
+const REVERSAL_MAX_PCT = 7
+const REVERSAL_MIN_GAP = 1.5
+const REVERSAL_MIN_AMOUNT = 2e7
+const REVERSAL_MIN_AMOUNT_RATIO = 2
+const REVERSAL_MIN_SAMPLES = 3
+const REVERSAL_MIN_SPAN_MIN = 2
 
 /* 竞价高置信：比预警门槛更严的规则层，只用于盘前 9:20–9:30。
  * 这不是回测胜率，竞价也没有权威历史可回测；它只减少“看起来强但买不到 / 孤军 / 高开追高”的样本。 */
@@ -3457,7 +3613,14 @@ let alertPollState = null
 let alertPollPersistAt = 0
 
 /* 把每一轮预警漏斗落盘，方便盘后回答“为什么没弹” */
-function persistAlertDiagnostics({ alertFunnel, alertBoard, stage, tradeDate, boardReady }) {
+function persistAlertDiagnostics({
+  alertFunnel,
+  alertBoard,
+  reversalBoard,
+  stage,
+  tradeDate,
+  boardReady
+}) {
   const now = Date.now()
   if (now - alertDiagPersistAt < 30000) return
   alertDiagPersistAt = now
@@ -3478,6 +3641,14 @@ function persistAlertDiagnostics({ alertFunnel, alertBoard, stage, tradeDate, bo
             pct: x.pct,
             alertScore: x.alertScore,
             geneScore: x.geneScore,
+            recommendTime: x.recommendTime
+          })),
+          reversal: (reversalBoard || []).map((x) => ({
+            code: x.code,
+            name: x.name,
+            pct: x.pct,
+            alertScore: x.alertScore,
+            pathLabel: x.pathLabel,
             recommendTime: x.recommendTime
           }))
         },
@@ -4185,6 +4356,149 @@ function alertStatusLabel(stageKey) {
   return '竞价锁定 · 未涨停'
 }
 
+/* ---------------- 竞价反包：水下弱转强独立通道 ---------------- */
+
+function reversalAlertSectorPart(x) {
+  if (x.sectorReady) return 100
+  const n = num(x.sectorTodayCount, 0)
+  if (n >= 5) return 75
+  if (n >= 2) return 60
+  return 30
+}
+
+function reversalPathPart(path) {
+  if (!path) return 0
+  return clamp(40 + num(path.pull, 0) * 8 + (num(path.minPct, 0) <= -2 ? 10 : 0), 0, 100)
+}
+
+/* 反包预警分 = 基因 35% + 路径 30% + 现价 15% + 板块 10% + 竞价额 10%。
+ * 路径占三成：没有“水下 → 拉红”的过程，单纯高开不算反包。 */
+function reversalAlertScore(x) {
+  const gene = num(x.geneScore, 0)
+  const pathPart = reversalPathPart(x.path)
+  const pctPart = clamp(((num(x.pct, 0) - REVERSAL_MIN_PCT) / 5) * 100, 0, 100)
+  const sectorPart = reversalAlertSectorPart(x)
+  const ratio = num(x.amountRatio, 0)
+  const amountPart = ratio >= 5 ? 100 : ratio >= 3 ? 80 : 60
+  const penalty = x.nuclearLevel === 'mid' ? 5 : 0
+  return Math.round(
+    clamp(
+      gene * 0.35 + pathPart * 0.3 + pctPart * 0.15 + sectorPart * 0.1 + amountPart * 0.1,
+      0,
+      100
+    ) - penalty
+  )
+}
+
+/* 与主预警同一口径：返回卡在哪一关，空榜也能解释 */
+function reversalAlertReject(x) {
+  if (!x || !x.code) return '无代码'
+  if (!x.reversalWatch) return '不在反包观察池'
+  if (!x.path || !x.path.weakToStrong) return '竞价路径未完成水下弱转强'
+  if (num(x.path.samples, 0) < REVERSAL_MIN_SAMPLES) {
+    return `路径样本 ${num(x.path.samples, 0)} < ${REVERSAL_MIN_SAMPLES}`
+  }
+  if (num(x.path.spanMin, 0) < REVERSAL_MIN_SPAN_MIN) {
+    return `路径跨度 ${num(x.path.spanMin, 0)} 分钟不足`
+  }
+  if (x.status !== 'watch' && x.status !== 'confirm') return '未入强势候选'
+  if (x.sealed) return '已封板 / 买不进'
+  if (x.gapToLimit == null) return '距涨停未知'
+  if (num(x.gapToLimit, 0) <= REVERSAL_MIN_GAP) return `距涨停 ${num(x.gapToLimit, 0)} 点，追高`
+  const pct = num(x.pct, null)
+  if (pct == null) return '涨幅缺失'
+  if (pct < REVERSAL_MIN_PCT) return `涨幅 ${round(pct, 2)}% 低于 ${REVERSAL_MIN_PCT}%`
+  if (pct > REVERSAL_MAX_PCT) return `涨幅 ${round(pct, 2)}% 高于 ${REVERSAL_MAX_PCT}%`
+  if (x.amount == null || num(x.amount, 0) < REVERSAL_MIN_AMOUNT) return '竞价额 <2000 万'
+  if (x.amountRatio == null || num(x.amountRatio, 0) < REVERSAL_MIN_AMOUNT_RATIO) {
+    return `竞价额占昨日成交 <${REVERSAL_MIN_AMOUNT_RATIO}%`
+  }
+  if (!x.sectorReady && num(x.sectorTodayCount, 0) < 2) return '板块无涨停核心'
+  if (num(x.geneScore, 0) < REVERSAL_MIN_GENE) {
+    return `基因 ${Math.round(num(x.geneScore, 0))} < ${REVERSAL_MIN_GENE}`
+  }
+  if (x.nuclearLevel === 'high') return '核按钮高风险'
+  return null
+}
+
+function buildReversalBoard(items, { stage, tradeDate, now, alertBoard } = {}) {
+  const stageKey = (stage && stage.key) || 'off'
+  /* 只在不可撤单的锁定段与定稿段弹；试撮 9:15–9:20 只记路径，不提醒 */
+  if (!['locked', 'final'].includes(stageKey)) return []
+  const stamp = now || beijingNow()
+  const stampIso = new Date().toISOString()
+  const stampTime = hhmm(stamp)
+  const taken = new Set((alertBoard || []).map((x) => x.code))
+  return (items || [])
+    .filter((x) => x && x.code && !taken.has(x.code) && reversalAlertReject(x) == null)
+    .map((x) => ({
+      code: x.code,
+      secid: x.secid,
+      name: x.name,
+      sector: x.sector,
+      sectorKey: x.sectorKey,
+      sectorHeat: x.sectorHeat,
+      sectorTodayCount: x.sectorTodayCount,
+      sectorReady: !!x.sectorReady,
+      lbc: 0,
+      fromPool: false,
+      reversalWatch: true,
+      price: x.price,
+      pct: x.pct,
+      limitUp: x.limitUp,
+      gapToLimit: x.gapToLimit,
+      sealed: false,
+      buyable: true,
+      sealRatio: 0,
+      sealFund: null,
+      firstSealLabel: '--:--',
+      firstSeal: 0,
+      floatCap: x.floatCap,
+      nuclearScore: x.nuclearScore,
+      nuclearLevel: x.nuclearLevel,
+      nuclearShort: x.nuclearShort,
+      blowCount: 0,
+      turnover: x.turnover,
+      amount: x.amount,
+      amountRatio: x.amountRatio,
+      volRatio: x.volRatio,
+      score: x.score,
+      alertScore: reversalAlertScore(x),
+      confidence: 'standard',
+      lane: 'reversal',
+      geneScore: x.geneScore,
+      nodeLabel: x.nodeLabel,
+      nodeTone: x.nodeTone,
+      status: x.status,
+      statusLabel: '竞价反包 · 水下弱转强',
+      stageKey,
+      alertMode: 'auction-reversal',
+      prevPct: x.prevPct,
+      runPct: x.runPct,
+      ztCount: x.ztCount,
+      path: x.path,
+      pathLabel: x.pathLabel,
+      tags: (x.tags || []).slice(0, 4),
+      reasons: (x.reasons || []).slice(0, 4),
+      risks: (x.risks || []).slice(0, 3),
+      weakLabel: x.weakLabel || '',
+      source: '反包观察池'
+    }))
+    .filter((x) => x.alertScore >= REVERSAL_SCORE_THRESHOLD)
+    .sort((a, b) => b.alertScore - a.alertScore || b.score - a.score)
+    .slice(0, REVERSAL_BOARD_SIZE)
+    .map((x) => {
+      const seen = alertFirstSeenOf(tradeDate, x.code, stamp)
+      return {
+        ...x,
+        recommendAt: seen.at,
+        recommendTime: seen.time,
+        lastSeenAt: stampIso,
+        lastSeenTime: stampTime
+      }
+    })
+}
+
 /* 预警榜只收“还能买”的票；结果直接给 /api/alerts 和前端持久化 */
 function buildAlertBoard(items, { stage, tradeDate, now }) {
   const stageKey = (stage && stage.key) || 'off'
@@ -4393,8 +4707,19 @@ function buildAuctionAlerts(payload) {
   const inStage = ALERT_STAGE_KEYS.includes(stage.key)
   const windowOpen = !!(active && inStage && win.open && !stage.frozen)
   const boardReady = windowOpen
-  const board = active && inStage ? (p.alertBoard || []).filter((x) => x && x.code) : []
-  const items = windowOpen ? board.slice(0, ALERT_MAX_ITEMS) : []
+  const normalBoard = active && inStage ? (p.alertBoard || []).filter((x) => x && x.code) : []
+  const reversalBoard =
+    active && !p.intraday && ['locked', 'final'].includes(stage.key)
+      ? (p.reversalBoard || []).filter((x) => x && x.code)
+      : []
+  /* 反包票更稀缺、窗口更短：同一轮优先弹反包，其次才是主预警 */
+  const popupSource = windowOpen
+    ? reversalBoard.length
+      ? reversalBoard
+      : normalBoard
+    : []
+  const items = popupSource.slice(0, ALERT_MAX_ITEMS)
+  const board = [...reversalBoard, ...normalBoard]
 
   const notes = [win.note]
   if (stage.frozen) {
@@ -4413,6 +4738,17 @@ function buildAuctionAlerts(payload) {
     )
     notes.push(
       '竞价预警分 = 基因 50% + 竞价强度 30% + 板块 12% + 昨日涨停池 8%，与竞价榜综合分不是同一口径。'
+    )
+  }
+  if (['locked', 'final'].includes(stage.key)) {
+    notes.push(
+      `竞价反包只认：昨日跌 ≥5% 且前 10 日涨 ≥20% 或含涨停；9:15–9:25 路径最低 ≤-1% 后拉回 +${REVERSAL_MIN_PCT}%~+${REVERSAL_MAX_PCT}%、拉升 ≥3 点、竞价额 ≥2000 万且 ≥昨日成交 ${REVERSAL_MIN_AMOUNT_RATIO}%、板块至少 2 家涨停核心；预警分 ≥${REVERSAL_SCORE_THRESHOLD}，独立 ${REVERSAL_BOARD_SIZE} 个名额，不占主预警。`
+    )
+    notes.push(
+      '反包路径由后端在 9:15–9:30 每 15 秒留痕：页面关着也有样本，但只有页面开着才会弹窗；后端 9:20 后才启动就只能看到后半段，样本不足不弹，不事后补算。'
+    )
+    notes.push(
+      '反包票不在昨日涨停池，缺少封板质量，按观察 / 试错处理，不进隔夜三强，也不是买入指令。'
     )
   }
   notes.push(
@@ -4440,13 +4776,16 @@ function buildAuctionAlerts(payload) {
     threshold: ALERT_SCORE_THRESHOLD,
     minGene: ALERT_MIN_GENE,
     scoreMode: stage.key === 'intraday' ? 'intraday' : 'auction',
+    reversalThreshold: REVERSAL_SCORE_THRESHOLD,
+    reversalCount: reversalBoard.length,
     window: { ...win, open: windowOpen },
     boardReady,
     count: items.length,
     boardCount: board.length,
-    highConfidenceCount: board.filter((x) => x.confidence === 'high').length,
+    highConfidenceCount: normalBoard.filter((x) => x.confidence === 'high').length,
     items,
     board,
+    reversalBoard,
     funnel: p.alertFunnel || null,
     tail: p.tail || null,
     notes
@@ -4822,6 +5161,7 @@ module.exports = {
   buildAuction,
   buildAuctionAlerts,
   buildAlertBoard,
+  buildReversalBoard,
   buildTailBoard,
   tailBoardFromSnapshot,
   readTailSnapshot,

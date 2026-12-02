@@ -317,6 +317,10 @@ export function ingestRecommendations(board, meta = {}) {
       statusLabel: x.statusLabel || rec.statusLabel || '盘中推荐 · 未封板',
       stageKey: x.stageKey || (meta.stage && meta.stage.key) || rec.stageKey || '',
       alertMode: x.alertMode || (meta.intraday ? 'intraday' : rec.alertMode || 'auction'),
+      pathLabel: x.pathLabel || rec.pathLabel || '',
+      prevPct: x.prevPct != null ? x.prevPct : rec.prevPct,
+      runPct: x.runPct != null ? x.runPct : rec.runPct,
+      ztCount: x.ztCount != null ? x.ztCount : rec.ztCount,
       tags: Array.isArray(x.tags) ? x.tags.slice(0, 4) : rec.tags || [],
       reasons: Array.isArray(x.reasons) ? x.reasons.slice(0, 4) : rec.reasons || [],
       risks: Array.isArray(x.risks) ? x.risks.slice(0, 3) : rec.risks || [],
@@ -443,7 +447,7 @@ function notifyDesktop(alert) {
     const n = new Notification(
       alert.tailSummary
         ? `尾盘超预期 · 明日观察 · ${alert.names.length} 只`
-        : `${alert.intraday ? '盘中预警' : '竞价预警'} · ${alert.actionable ? '可执行' : '观察'} · ${alert.name}`,
+        : `${alert.reversal ? '竞价反包' : alert.intraday ? '盘中预警' : '竞价预警'} · ${alert.actionable ? '可执行' : '观察'} · ${alert.name}`,
       {
         body: alert.tailSummary
           ? `${alert.names.join('、')}\n只作明日观察，不是隔夜三强，也不是买入指令。`
@@ -526,6 +530,11 @@ function makeAlert(x, payload, key, cat) {
     windowKey: win ? win.key : '',
     windowLabel: win ? win.label : '',
     alertMode: x.alertMode || (intraday ? 'intraday' : 'auction'),
+    reversal: x.alertMode === 'auction-reversal',
+    pathLabel: x.pathLabel || '',
+    prevPct: x.prevPct == null ? null : x.prevPct,
+    runPct: x.runPct == null ? null : x.runPct,
+    ztCount: x.ztCount == null ? null : x.ztCount,
     intraday,
     tradeDateLabel: payload.tradeDateLabel || '',
     tags: Array.isArray(x.tags) ? x.tags.slice(0, 4) : [],
@@ -551,6 +560,7 @@ function buildSummary(alerts, payload) {
     stageLabel: payload.stage ? payload.stage.label : '',
     intraday: !!payload.intraday,
     statusLabel: payload.intraday ? '盘中快照' : '竞价快照',
+    reversalCount: alerts.filter((x) => x.reversal).length,
     names: alerts.map((x) => `${x.name} ${x.score}`),
     actionableCount: alerts.filter((x) => x.actionable).length,
     pendingCount: alerts.filter((x) => !x.actionable).length,

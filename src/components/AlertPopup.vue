@@ -22,6 +22,7 @@ const duration = computed(() => (isSummary.value ? 24000 : 16000))
 const kickerText = computed(() => {
   if (!props.alert) return ''
   if (isTail.value) return '尾盘超预期 · 明日观察'
+  if (props.alert.reversal) return '竞价反包 · 水下弱转强'
   const mode = isIntraday.value ? '盘中' : '竞价'
   if (isSummary.value) return `${mode}预警 · 本轮汇总`
   if (actionable.value) return `${mode}预警 · ${isIntraday.value ? '可执行' : '可挂单'}`
@@ -53,6 +54,9 @@ const windowLine = computed(() => {
   const a = props.alert
   if (!a) return ''
   if (a.sealed) return '已封板，无法挂单'
+  if (a.reversal) {
+    return '昨日大跌后弱转强，缺封板质量；只作观察 / 试错，9:30 后看承接，不保证成交'
+  }
   if (isIntraday.value) {
     return '未封板，盘中仍可挂单；封板、炸板不回封或冲高回落按失效处理'
   }

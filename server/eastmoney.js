@@ -285,6 +285,37 @@ async function scanMarketLeaders(limit = 80) {
 }
 
 /**
+ * 全市场实时跌幅榜（沪深 A 股，剔除 ST / 退市整理）。
+ * 收盘后取跌幅榜，用于预建“水下弱转强”观察池：
+ * 昨天大跌但前期有涨幅 / 涨停的票，明天竞价可能反包。
+ * 只做观察池，不直接进推荐；竞价阶段由分时路径二次确认。
+ */
+async function scanDecliners(limit = 200) {
+  const size = Math.max(40, Math.min(300, Number(limit) || 200))
+  return cached(`scan:decliners:${size}`, 30000, async () => {
+    const url =
+      `https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=${size}&po=0&np=1` +
+      `&ut=${UT_QUOTE}&fltt=2&invt=2&fid=f3` +
+      `&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23` +
+      `&fields=${QUOTE_FIELDS}&_=${Date.now()}`
+    const json = await emFetch(url, { timeout: 10000 })
+    const diff = json && json.data && json.data.diff
+    if (!Array.isArray(diff)) return { items: [], at: Date.now() }
+    const items = diff
+      .map(normalizeQuote)
+      .filter(
+        (q) =>
+          q &&
+          q.code &&
+          /^\d{6}$/.test(q.code) &&
+          !/ST|退/i.test(q.name || '') &&
+          q.pct != null
+      )
+    return { items, at: Date.now() }
+  })
+}
+
+/**
  * 尾盘“明日超预期”专用扫描：只在中低位找今天没涨停、但日内走强且板块有涨停核心的票。
  * 不能沿用涨幅榜（那天然是高位），这里按成交额 + 换手率各取一批活跃股，再去重过滤。
  * 只做尾盘扫描，不并入竞价 / 盘中预警主榜。
@@ -1156,6 +1187,7 @@ module.exports = {
   getBoards,
   getBoardQuotes,
   scanMarketLeaders,
+  scanDecliners,
   scanTailSurprises,
   batchQuotes,
   tencentQuotes,

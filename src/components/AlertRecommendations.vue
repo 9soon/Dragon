@@ -23,7 +23,15 @@ const recMode = computed(() => {
   const hit = list.find((r) => r.alertMode)
   return hit ? hit.alertMode : ''
 })
-const scopeTitle = computed(() => (recMode.value === 'auction' ? '竞价推荐' : '预警推荐'))
+const hasReversal = computed(() => {
+  const list = currentRecommendations.value.length
+    ? currentRecommendations.value
+    : pastRecommendations.value
+  return list.some((r) => r.alertMode === 'auction-reversal')
+})
+const scopeTitle = computed(() =>
+  hasReversal.value ? '竞价反包 / 推荐' : recMode.value === 'auction' ? '竞价推荐' : '预警推荐'
+)
 const scopeSub = computed(() => {
   const base = `按预警分从强到弱 · 当前 ${activeCount.value} 只在榜`
   return recMode.value === 'auction' ? `高置信优先 · ${base}` : base
@@ -78,6 +86,9 @@ function isHotScore(score) {
               v-if="r.lastSeenTime && r.lastSeenTime !== r.recommendTime"
               class="mono rec-time"
             >最近 {{ r.lastSeenTime }}</span>
+          </div>
+          <div v-if="r.pathLabel" class="rec-line rec-path">
+            <span>{{ r.pathLabel }}</span>
           </div>
           <div class="rec-meta">
             <span>现价 {{ fmtPrice(r.price) }}</span>
@@ -251,6 +262,10 @@ function isHotScore(score) {
 .rec-time {
   color: var(--dim);
   letter-spacing: 0.02em;
+}
+
+.rec-path {
+  color: var(--gold, #d9a441);
 }
 
 .rec-meta {
