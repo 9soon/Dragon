@@ -59,6 +59,7 @@ const {
 } = require('./calibration')
 const { recordRecommendations, getRecAudit } = require('./rec-ledger')
 const { ensureReversalWatch } = require('./reversal-watch')
+const { buildMainline } = require('./mainline')
 
 const PORT = Number(process.env.PORT || 8787)
 const DIST = path.join(__dirname, '..', 'dist')
@@ -472,6 +473,27 @@ async function buildDashboard() {
     quotesByCode: qMap
   })
 
+  /* 主线种子雷达：链级聚类 + 近 20 日广度事件研究 + 龙一/伴生/补涨角色 */
+  let mainline = null
+  try {
+    mainline = buildMainline({
+      pool,
+      prevPool,
+      tradeDate,
+      prevTradeDate,
+      sectors: sectorData.all,
+      calibration: peekPromotionCalibration()
+    })
+    if (mainline) {
+      mainline.provisional = !!market.live
+      if (mainline.provisional) {
+        mainline.note = '盘中口径：涨停家数与封板质量会随封板变化，收盘后定稿。'
+      }
+    }
+  } catch (err) {
+    warnings.push(`主线种子雷达计算失败：${err.message}`)
+  }
+
   if (warnings.length) sentiment.warnings = warnings
   sentiment.incomplete = warnings.some((w) => w.includes('炸板') || w.includes('行情'))
 
@@ -531,6 +553,7 @@ async function buildDashboard() {
       : null,
     picks,
     review,
+    mainline,
     watchSecids,
     warnings,
     source: {

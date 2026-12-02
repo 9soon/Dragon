@@ -34,6 +34,43 @@ const { verifiedCount } = useCatalysts()
 const showRest = ref(false)
 const showThemes = ref(false)
 
+const mainline = computed(() => props.dashboard.mainline || null)
+const mlClusters = computed(() => (mainline.value && mainline.value.clusters) || [])
+const mlLead = computed(() => mlClusters.value[0] || null)
+const mlRest = computed(() => mlClusters.value.slice(1))
+const mlSeeds = computed(() => (mainline.value && mainline.value.sectorSeeds) || [])
+const mlHistory = computed(() => (mainline.value && mainline.value.previousMainlines) || [])
+const mlBase = computed(() => (mainline.value && mainline.value.baseRates) || null)
+const showMlRest = ref(false)
+
+function mlToneClass(tone) {
+  if (tone === 'hot') return 'chip--red'
+  if (tone === 'gold') return 'chip--gold'
+  if (tone === 'risk') return 'chip--warn'
+  return 'chip--dim'
+}
+
+function trajMax(cluster) {
+  return Math.max(1, ...(cluster.trajectory || []).map((x) => x.count))
+}
+
+function trajHeight(cluster, count) {
+  const max = trajMax(cluster)
+  return Math.max(3, Math.round((count / max) * 36))
+}
+
+function roleRows(cluster) {
+  if (!cluster || !cluster.roles) return []
+  const r = cluster.roles
+  const rows = []
+  if (r.leader) rows.push({ key: 'leader', label: '龙一', item: r.leader, tone: 'red' })
+  if (r.companion) rows.push({ key: 'companion', label: '伴生', item: r.companion, tone: 'gold' })
+  for (const x of r.catchup || []) {
+    rows.push({ key: `catchup-${x.code}`, label: '补涨', item: x, tone: 'blue' })
+  }
+  return rows
+}
+
 function strengthOf(sector) {
   if (sector.gatesPassed != null) return sector.gatesPassed
   return (sector.checks || []).filter((c) => c.pass && !c.proxy).length
@@ -165,6 +202,198 @@ const rankedThemes = computed(() =>
           再扣炸板、过热换手、容量中军与薄封；节点与情绪是排序因子，不是胜率保证。
         </div>
       </div>
+    </section>
+
+    <section v-if="mainline && mlClusters.length" class="section">
+      <header class="section-head">
+        <span class="section-title">主线种子雷达</span>
+        <span class="chip chip--blue">独立观察层</span>
+        <span class="section-count">{{ mlClusters.length }} 条链 · 按种子分排序</span>
+      </header>
+      <p class="section-note">
+        把东财行业按产业链聚类，避免 IT服务、软件、通信设备拆开后谁都不像主线。只看链级涨停广度与高度：
+        新种子是前面冷、今天首次 ≥3 家；主线回流是高潮洗盘后重新放量。它是观察层，不是买入信号，也不改三关结论。
+      </p>
+
+      <article v-if="mlLead" class="panel ml-card">
+        <div class="ml-head">
+          <div class="ml-title">
+            <b>{{ mlLead.label }}</b>
+            <span class="chip" :class="mlToneClass(mlLead.stageTone)">{{ mlLead.stageLabel }}</span>
+            <span v-if="mainline.provisional" class="chip chip--gold">盘中未定稿</span>
+          </div>
+          <div class="ml-score">
+            <b>{{ mlLead.score }}</b>
+            <small>种子分</small>
+          </div>
+        </div>
+        <div class="ml-meta">
+          今 {{ mlLead.todayCount }} 家 · 昨 {{ mlLead.prevCount }} 家 · 近 5 日高潮 {{ mlLead.peakBefore }} 家 ·
+          最高 {{ mlLead.maxBoard }} 板 · 覆盖 {{ mlLead.branches.length }} 个行业
+        </div>
+
+        <div class="ml-traj">
+          <div v-for="p in mlLead.trajectory" :key="p.date" class="ml-bar">
+            <em>{{ p.count }}</em>
+            <span
+              class="ml-bar-fill"
+              :class="{ 'is-today': p.date === mainline.tradeDate }"
+              :style="{ height: trajHeight(mlLead, p.count) + 'px' }"
+            ></span>
+            <small>{{ p.label }}</small>
+          </div>
+        </div>
+
+        <div class="ml-branches">
+          <span v-for="b in mlLead.branches" :key="b.name" class="chip chip--dim ml-branch">
+            {{ b.name }} {{ b.count }}家 · {{ b.maxBoard }}板
+          </span>
+        </div>
+
+        <div class="ml-roles">
+          <div v-for="row in roleRows(mlLead)" :key="row.key" class="ml-role">
+            <span class="chip" :class="'chip--' + row.tone">{{ row.label }}</span>
+            <div class="ml-role-main">
+              <div class="ml-role-name">
+                <b>{{ row.item.name }}</b>
+                <span class="mono dim">{{ row.item.code }}</span>
+                <span v-if="!row.item.buyable" class="chip chip--warn">买不到</span>
+              </div>
+              <div class="ml-role-meta">{{ row.item.reason }}</div>
+              <div v-if="row.item.risks && row.item.risks.length" class="ml-role-risk">
+                {{ row.item.risks[0] }}
+              </div>
+            </div>
+          </div>
+          <p v-if="!roleRows(mlLead).length" class="ml-empty">
+            今天这条链没有可参与核心，只有高度 / 秒板可看。
+          </p>
+        </div>
+
+        <div
+          v-if="mlLead.roles && (mlLead.roles.space.length || mlLead.roles.fastSeals.length)"
+          class="ml-watch"
+        >
+          <span class="ml-watch-label">高度 / 秒板</span>
+          <span v-for="x in mlLead.roles.space" :key="'s' + x.code" class="chip chip--dim">
+            高度 {{ x.name }} {{ x.lbc }}板{{ x.oneWord ? ' · 一字' : '' }}{{ x.blowCount >= 3 ? ' · ' + x.blowCount + '炸' : '' }}
+          </span>
+          <span v-for="x in mlLead.roles.fastSeals" :key="'f' + x.code" class="chip chip--dim">
+            秒板 {{ x.name }} · 封比 {{ x.sealRatio == null ? '--' : x.sealRatio }}%
+          </span>
+        </div>
+
+        <p v-for="(e, i) in mlLead.evidence" :key="'e' + i" class="ml-evidence">{{ e }}</p>
+        <p v-for="(r, i) in mlLead.risks" :key="'r' + i" class="ml-risk">{{ r }}</p>
+        <p class="ml-base-line">{{ mlLead.baseRateLine }}</p>
+      </article>
+
+      <div v-if="mlRest.length" class="panel more-panel ml-more">
+        <div v-for="(c, i) in mlRest" :key="c.key" class="more-row">
+          <span class="more-rank">{{ String(i + 2).padStart(2, '0') }}</span>
+          <div class="more-main">
+            <div class="more-title">
+              <b>{{ c.label }}</b>
+              <span class="chip" :class="mlToneClass(c.stageTone)">{{ c.stageLabel }}</span>
+            </div>
+            <div class="more-meta">
+              今 {{ c.todayCount }} 家 · 昨 {{ c.prevCount }} 家 · 最高 {{ c.maxBoard }} 板
+              <template v-if="c.roles && c.roles.leader"> · 龙一 {{ c.roles.leader.name }}</template>
+            </div>
+          </div>
+          <div class="more-heat">
+            <b>{{ c.score }}</b>
+            <small>种子分</small>
+          </div>
+        </div>
+        <button class="more-toggle" @click="showMlRest = !showMlRest">
+          {{ showMlRest ? '收起其余链' : `展开其余 ${mlRest.length} 条链` }}
+        </button>
+      </div>
+
+      <div v-if="showMlRest" class="ml-more-cards">
+        <article v-for="c in mlRest" :key="c.key" class="panel ml-card">
+          <div class="ml-head">
+            <div class="ml-title">
+              <b>{{ c.label }}</b>
+              <span class="chip" :class="mlToneClass(c.stageTone)">{{ c.stageLabel }}</span>
+            </div>
+            <div class="ml-score">
+              <b>{{ c.score }}</b>
+              <small>种子分</small>
+            </div>
+          </div>
+          <div class="ml-meta">
+            今 {{ c.todayCount }} 家 · 昨 {{ c.prevCount }} 家 · 近 5 日高潮 {{ c.peakBefore }} 家 ·
+            最高 {{ c.maxBoard }} 板
+          </div>
+          <div class="ml-roles">
+            <div v-for="row in roleRows(c)" :key="row.key" class="ml-role">
+              <span class="chip" :class="'chip--' + row.tone">{{ row.label }}</span>
+              <div class="ml-role-main">
+                <div class="ml-role-name">
+                  <b>{{ row.item.name }}</b>
+                  <span class="mono dim">{{ row.item.code }}</span>
+                  <span v-if="!row.item.buyable" class="chip chip--warn">买不到</span>
+                </div>
+                <div class="ml-role-meta">{{ row.item.reason }}</div>
+              </div>
+            </div>
+            <p v-if="!roleRows(c).length" class="ml-empty">没有可参与核心，只有高度 / 秒板。</p>
+          </div>
+          <p v-for="(r, i) in c.risks" :key="'r' + i" class="ml-risk">{{ r }}</p>
+          <p class="ml-base-line">{{ c.baseRateLine }}</p>
+        </article>
+      </div>
+
+      <div v-if="mlHistory.length" class="panel panel-pad ml-history">
+        <div class="ml-sub-head">以往主线峰值（近 20 日）</div>
+        <div v-for="h in mlHistory" :key="h.key" class="ml-history-row">
+          <span class="mono dim">{{ h.dateLabel }}</span>
+          <b>{{ h.label }}</b>
+          <span class="mono">{{ h.peak }} 家</span>
+          <span class="dim">最高 {{ h.maxBoard }} 板</span>
+        </div>
+      </div>
+
+      <div v-if="mlBase" class="panel panel-pad ml-base-panel">
+        <div class="ml-sub-head">历史同类阶段 · 次日广度维持率</div>
+        <div class="ml-base-grid">
+          <div class="ml-base-item">
+            <b>{{ mlBase.seed.keptRate == null ? '--' : mlBase.seed.keptRate + '%' }}</b>
+            <small>新种子 · {{ mlBase.seed.samples }} 样本</small>
+          </div>
+          <div class="ml-base-item">
+            <b class="is-up">{{ mlBase.revival.keptRate == null ? '--' : mlBase.revival.keptRate + '%' }}</b>
+            <small>回流 · {{ mlBase.revival.samples }} 样本</small>
+          </div>
+          <div class="ml-base-item">
+            <b>{{ mlBase.main.keptRate == null ? '--' : mlBase.main.keptRate + '%' }}</b>
+            <small>主升 · {{ mlBase.main.samples }} 样本</small>
+          </div>
+        </div>
+        <p class="ml-base-note">
+          “维持”= 次日该链涨停家数 ≥ 今日 60% 且 ≥2 家。样本来自本机近 {{ mlBase.window }}
+          个交易日涨停池，统计的是链级广度，不是个股胜率；样本少、行情窗口强时只当方向。
+        </p>
+      </div>
+
+      <div v-if="mlSeeds.length" class="panel more-panel ml-seeds">
+        <div class="ml-sub-head">单行业种子（聚类前）</div>
+        <div v-for="s in mlSeeds" :key="s.name" class="ml-seed-row">
+          <b>{{ s.name }}</b>
+          <span class="chip" :class="mlToneClass(s.stageTone)">{{ s.stageLabel }}</span>
+          <span class="ml-seed-meta">
+            {{ s.todayCount }} 家 · 最高 {{ s.maxBoard }} 板 · 热度 {{ s.heat == null ? '--' : s.heat }}
+          </span>
+          <span class="mono">{{ s.score }}</span>
+        </div>
+      </div>
+
+      <p class="ml-foot">
+        链 = 东财行业聚类，不等于官方概念板块，无法核验「华为含量」；龙一剔除一字 / 秒板与高炸板薄封，
+        补涨需要次日竞价确认。雷达只做观察，三关未过时仍按空仓处理。
+      </p>
     </section>
 
     <section class="section">
@@ -705,6 +934,323 @@ const rankedThemes = computed(() =>
   border-top: 1px dashed rgba(255, 255, 255, 0.07);
   font-size: 11.5px;
   line-height: 1.6;
+  color: var(--dim);
+}
+
+.ml-card {
+  padding: 12px;
+}
+
+.ml-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ml-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ml-title b {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.ml-score {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: baseline;
+  gap: 3px;
+  font-family: var(--mono);
+}
+
+.ml-score b {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--gold);
+}
+
+.ml-score small {
+  font-size: 9.5px;
+  color: var(--dim);
+}
+
+.ml-meta {
+  margin-top: 6px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.ml-traj {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin: 10px 0 2px;
+  padding: 8px 6px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.ml-bar {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+}
+
+.ml-bar em {
+  font-style: normal;
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1;
+  color: var(--muted);
+}
+
+.ml-bar-fill {
+  width: 100%;
+  max-width: 26px;
+  border-radius: 4px 4px 0 0;
+  background: linear-gradient(180deg, rgba(255, 180, 94, 0.55), rgba(255, 180, 94, 0.16));
+}
+
+.ml-bar-fill.is-today {
+  background: linear-gradient(180deg, var(--gold), rgba(255, 180, 94, 0.35));
+  box-shadow: 0 0 10px rgba(255, 180, 94, 0.25);
+}
+
+.ml-bar small {
+  font-size: 9.5px;
+  color: var(--dim);
+  letter-spacing: 0.02em;
+}
+
+.ml-branches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 8px;
+}
+
+.ml-branch {
+  font-size: 10.5px;
+}
+
+.ml-roles {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.07);
+}
+
+.ml-role {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.ml-role-main {
+  min-width: 0;
+}
+
+.ml-role-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+}
+
+.ml-role-name b {
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.ml-role-meta {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.ml-role-risk {
+  margin-top: 2px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: #d9a58f;
+}
+
+.ml-empty {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--dim);
+}
+
+.ml-watch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 9px;
+}
+
+.ml-watch-label {
+  font-size: 10.5px;
+  color: var(--dim);
+  letter-spacing: 0.08em;
+}
+
+.ml-evidence {
+  margin: 8px 0 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.ml-risk {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: #d9a58f;
+}
+
+.ml-base-line {
+  margin: 7px 0 0;
+  padding-top: 7px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.07);
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: var(--dim);
+}
+
+.ml-more {
+  margin-top: 10px;
+}
+
+.ml-more-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.ml-history {
+  margin-top: 10px;
+}
+
+.ml-sub-head {
+  margin-bottom: 6px;
+  font-size: 11.5px;
+  letter-spacing: 0.06em;
+  color: var(--gold);
+}
+
+.ml-history-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 0;
+  border-bottom: 1px dashed rgba(255, 255, 255, 0.05);
+  font-size: 11.5px;
+}
+
+.ml-history-row:last-child {
+  border-bottom: 0;
+}
+
+.ml-history-row b {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.ml-history-row .mono {
+  margin-left: auto;
+}
+
+.ml-base-panel {
+  margin-top: 10px;
+}
+
+.ml-base-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.ml-base-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 6px 0;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.ml-base-item b {
+  font-family: var(--mono);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-soft);
+}
+
+.ml-base-item small {
+  font-size: 9.5px;
+  color: var(--dim);
+}
+
+.ml-base-note {
+  margin: 8px 0 0;
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: var(--dim);
+}
+
+.ml-seeds {
+  margin-top: 10px;
+}
+
+.ml-seed-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 0;
+  border-bottom: 1px dashed rgba(255, 255, 255, 0.05);
+  font-size: 11.5px;
+}
+
+.ml-seed-row:last-child {
+  border-bottom: 0;
+}
+
+.ml-seed-row b {
+  min-width: 64px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.ml-seed-meta {
+  flex: 1;
+  font-size: 10.5px;
+  color: var(--dim);
+}
+
+.ml-seed-row .mono {
+  color: var(--muted);
+}
+
+.ml-foot {
+  margin: 9px 2px 0;
+  font-size: 10.5px;
+  line-height: 1.65;
   color: var(--dim);
 }
 </style>

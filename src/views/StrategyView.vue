@@ -606,6 +606,61 @@ const currentGate = computed(() => props.dashboard && props.dashboard.gate)
 
     <section class="section">
       <header class="section-head">
+        <span class="section-title">主线种子雷达 · 口径</span>
+        <span class="section-count">先看链，再选角色 · 不改三关</span>
+      </header>
+      <div class="strategy-list">
+        <div class="strategy-item">
+          <span class="strategy-no">01</span>
+          <div class="strategy-body">
+            <h4>链级聚类，不是官方概念</h4>
+            <p>
+              东财行业是“行业”，主线常是“链”。把 IT服务、软件、通信设备、计算机设备、半导体、元件、消费电子等
+              聚成“国产算力 / 电子链”，机器人、汽车链、新能源、大消费等同理。聚类是为了看链级广度，
+              无法核验个股的“华为含量”或真实概念归属。
+            </p>
+          </div>
+        </div>
+        <div class="strategy-item">
+          <span class="strategy-no">02</span>
+          <div class="strategy-body">
+            <h4>四个阶段，只看广度与高度</h4>
+            <p>
+              新种子：前 4 日峰值 ≤2 家，今天首次 ≥3 家。主线回流：前 5 日高潮 ≥5 家，洗盘到 ≤30%，
+              今天 ≥3 家且较昨日 ≥1.8 倍。主线主升：今天 ≥5 家、昨天 ≥3 家、高度 ≥3 板。
+              退潮：较高潮缩到 ≤25% 且不再回升。发酵中 / 观察只是过渡，不构成买入信号。
+            </p>
+          </div>
+        </div>
+        <div class="strategy-item">
+          <span class="strategy-no">03</span>
+          <div class="strategy-body">
+            <h4>龙一 / 伴生 / 补涨怎么选</h4>
+            <p>
+              龙一：可成交的换手核心，2 板以上、炸板 ≤1、封比 ≥0.3%、换手 ≤35%；一字 / 秒板不进龙一。
+              伴生：另一只 2 板以上、炸板 ≤2，优先不同行业。补涨：1 板、10:30 前首封、0–1 炸、
+              封比 ≥0.5%、换手 ≤15%。高度板与秒板单列参照，不当成可买。
+            </p>
+          </div>
+        </div>
+        <div class="strategy-item">
+          <span class="strategy-no">04</span>
+          <div class="strategy-body">
+            <h4>历史只做参考，不当胜率</h4>
+            <p>
+              用本机近 20 个交易日涨停池做事件研究：统计同类阶段次日“链级广度维持”（≥今日 60% 且 ≥2 家）
+              与走强的比例，并列出以往主线峰值。样本少、行情窗口强时只当方向，不是个股胜率。
+            </p>
+            <div class="check-map">
+              雷达是观察层：三关全过的板块才进入严格候选；三关未过时，雷达再热也按空仓 / 观察处理。
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <header class="section-head">
         <span class="section-title">情绪周期 · 节点票 · 基因分</span>
         <span class="section-count">把“强”拆成可解释的分数</span>
       </header>
