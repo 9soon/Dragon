@@ -615,8 +615,9 @@ async function batchQuotes(secids, { seal = false } = {}) {
       const boardSecids = clean.filter((s) => /\.BK\d{4}$/.test(s))
       const indexSecids = stockSecids.filter((s) => INDEX_SECID_RE.test(s))
       const normalStocks = stockSecids.filter((s) => !INDEX_SECID_RE.test(s))
-      /* 封单需要腾讯五档买一量，与东财报价并行拉取，避免串行等待 */
-      const tqTask = seal && normalStocks.length
+      /* 腾讯实时价始终并行拉取：东财主节点被重置时会落到 push2test 备用节点，
+         该节点报价延迟可达半小时，价格/成交额/换手全是旧快照，不能直接当实时数据用 */
+      const tqTask = normalStocks.length
         ? tencentQuotes(normalStocks).catch(() => [])
         : Promise.resolve([])
       let emItems = []
@@ -655,35 +656,42 @@ async function batchQuotes(secids, { seal = false } = {}) {
         Promise.all(needBoards.map((s) => emBoardQuote(s.split('.')[1]).catch(() => null)))
       ])
       let tqItems = []
-      if (seal) {
-        tqItems = needStocks.length ? tqAll.filter((q) => needStocks.includes(q.secid)) : []
-      } else if (needStocks.length) {
-        tqItems = await tencentQuotes(needStocks).catch(() => [])
+      if (needStocks.length) {
+        tqItems = tqAll.filter((q) => needStocks.includes(q.secid))
       }
-      /* 东财负责主力资金，腾讯负责实时价与五档；备用节点给深市返回的现价会滞后，封单场景统一以腾讯为准 */
+      /* 东财负责主力资金，腾讯负责实时价与五档；备用节点报价滞后时以腾讯为准。
+         若两边现价偏差超过 0.5%，说明东财这一份是延迟快照，主力净流入一并置空，
+         宁可显示 --，也不把半小时前的资金当成实时资金。 */
       let merged = emItems
-      if (seal && tqAll.length) {
+      if (tqAll.length) {
         const tqMap = new Map(tqAll.map((q) => [q.secid, q]))
         merged = emItems.map((q) => {
           const t = tqMap.get(q.secid)
           if (!t) return q
           const pick = (a, b) => (a != null ? a : b)
+          const tqPriceOk = t.price != null && t.price > 0
+          const staleEm = tqPriceOk && q.price != null && q.price > 0
+            ? Math.abs(q.price - t.price) / t.price > 0.005
+            : false
           return {
             ...q,
-            price: pick(t.price, q.price),
-            pct: pick(t.pct, q.pct),
-            change: pick(t.change, q.change),
-            volume: pick(t.volume, q.volume),
-            amount: pick(t.amount, q.amount),
-            turnover: pick(t.turnover, q.turnover),
+            price: pick(tqPriceOk ? t.price : null, q.price),
+            pct: pick(tqPriceOk ? t.pct : null, q.pct),
+            change: pick(tqPriceOk ? t.change : null, q.change),
+            volume: pick(tqPriceOk ? t.volume : null, q.volume),
+            amount: pick(tqPriceOk ? t.amount : null, q.amount),
+            turnover: pick(tqPriceOk ? t.turnover : null, q.turnover),
             volRatio: pick(t.volRatio, q.volRatio),
-            high: pick(t.high, q.high),
-            low: pick(t.low, q.low),
-            open: pick(t.open, q.open),
-            prevClose: pick(t.prevClose, q.prevClose),
-            totalCap: pick(t.totalCap, q.totalCap),
-            floatCap: pick(t.floatCap, q.floatCap),
+            high: pick(tqPriceOk ? t.high : null, q.high),
+            low: pick(tqPriceOk ? t.low : null, q.low),
+            open: pick(tqPriceOk ? t.open : null, q.open),
+            prevClose: pick(tqPriceOk ? t.prevClose : null, q.prevClose),
+            totalCap: pick(tqPriceOk ? t.totalCap : null, q.totalCap),
+            floatCap: pick(tqPriceOk ? t.floatCap : null, q.floatCap),
             quoteTime: t.quoteTime || q.quoteTime,
+            mainInflow: staleEm ? null : q.mainInflow,
+            mainPct: staleEm ? null : q.mainPct,
+            mainStale: staleEm,
             limitUp: pick(t.limitUp, q.limitUp),
             limitDown: pick(t.limitDown, q.limitDown),
             bid1: t.bid1,
