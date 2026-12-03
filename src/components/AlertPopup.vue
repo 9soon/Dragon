@@ -25,10 +25,26 @@ const isIntraday = computed(
 )
 const duration = computed(() => (isSummary.value ? 24000 : 16000))
 
+/* 竞价定稿的具体时间标签：弹窗里同时保留触发时刻，避免只看到“刚刚” */
+const stageTag = computed(() => {
+  const a = props.alert
+  if (!a) return ''
+  if (a.stageKey === 'final') return '9:25 定稿'
+  if (a.stageKey === 'locked') return '9:20 锁单'
+  if (a.intraday || a.stageKey === 'intraday') return '盘中实时'
+  return ''
+})
+
+const sectorSealText = computed(() => {
+  const a = props.alert
+  if (!a || !a.sectorSealCount || a.sectorSealCount < 2) return ''
+  return `同板块 ${a.sectorSealCount} 只贴板`
+})
+
 const kickerText = computed(() => {
   if (!props.alert) return ''
   if (isTail.value) return '尾盘超预期 · 明日观察'
-  if (isSpill.value || isSpillSummary.value) return '板块溢出 · 同板块套利观察'
+  if (isSpill.value || isSpillSummary.value) return '竞价强势板块 · 溢出观察'
   if (props.alert.reversal) return '竞价反包 · 水下弱转强'
   const mode = isIntraday.value ? '盘中' : '竞价'
   if (isSummary.value) return `${mode}预警 · 本轮汇总`
@@ -123,7 +139,8 @@ function onCatalyst() {
           </span>
           <span class="alert-head-right">
             <span v-if="queued" class="alert-queued">还有 {{ queued }} 条</span>
-            <span class="alert-time mono">{{ alert.time }}</span>
+            <span v-if="stageTag" class="chip chip--blue alert-stage">{{ stageTag }}</span>
+            <span class="alert-time mono">{{ isSummary ? alert.time : `触发 ${alert.time}` }}</span>
             <button class="alert-close" aria-label="关闭预警" @click="emit('close')">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
                 <path d="M6 6l12 12M18 6L6 18" stroke-linecap="round" />
@@ -206,6 +223,7 @@ function onCatalyst() {
             <span v-else-if="alert.catalyst" class="chip" :class="actionable ? 'chip--gold' : 'chip--warn'">
               {{ alert.catalyst.label }}
             </span>
+            <span v-if="alert.sectorSealCount >= 2" class="chip chip--blue">{{ sectorSealText }}</span>
             <span v-if="alert.geneScore != null" class="chip chip--blue">基因 {{ alert.geneScore }}</span>
             <span v-for="tag in alert.tags" :key="tag" class="tag">{{ tag }}</span>
           </div>
@@ -436,8 +454,16 @@ function onCatalyst() {
 
 .alert-time {
   font-size: 11px;
-  color: var(--dim);
+  color: var(--text-soft);
   letter-spacing: 0.04em;
+}
+
+.alert-stage {
+  padding: 0 5px;
+  font-size: 9.5px;
+  line-height: 16px;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
 }
 
 .alert-close {

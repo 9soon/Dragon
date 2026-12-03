@@ -74,6 +74,7 @@ function isHotScore(score) {
             <b>{{ r.name }}</b>
             <span class="mono">{{ r.code }}</span>
             <span class="chip chip--gold">{{ r.statusLabel }}</span>
+            <span v-if="r.sectorSealCount >= 2" class="chip chip--blue">同板块 {{ r.sectorSealCount }} 只贴板</span>
             <span v-if="r.confidence === 'high'" class="chip chip--red">高置信</span>
             <span v-if="r.nuclearLevel === 'mid'" class="chip chip--warn">
               防核按钮 {{ r.nuclearScore }}

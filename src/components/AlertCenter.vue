@@ -420,6 +420,7 @@ function verify(item) {
       </div>
 
       <div class="ae-meta">
+        <span v-if="item.sectorSealCount >= 2" class="chip chip--blue">同板块 {{ item.sectorSealCount }} 只贴板</span>
         <span v-if="item.catalyst && !item.spill" class="chip" :class="item.actionable ? 'chip--gold' : 'chip--warn'">
           {{ item.catalyst.label }}
         </span>

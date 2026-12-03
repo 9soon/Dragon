@@ -193,6 +193,23 @@ const spillMeta = computed(() => (auction.value && auction.value.spillMeta) || n
 const spillBoard = computed(() => (auction.value && auction.value.spillBoard) || [])
 const spillTriggers = computed(() => (spillMeta.value && spillMeta.value.triggers) || [])
 const spillNear = computed(() => (spillMeta.value && spillMeta.value.nearMiss) || [])
+/* 竞价强势板块：9:20 锁单后统计同板块 ≥2 只核心贴板；9:30 后用溢出快照兜底 */
+const sectorStrongLive = computed(() => (auction.value && auction.value.sectorStrong) || [])
+const sectorStrong = computed(() =>
+  sectorStrongLive.value.length ? sectorStrongLive.value : spillTriggers.value
+)
+const sectorStrongStage = computed(() => {
+  const key = auctionStage.value ? auctionStage.value.key : ''
+  if (key === 'final') return '9:25 定稿'
+  if (key === 'locked') return '9:20 锁单'
+  if (spillMeta.value && spillMeta.value.snapshot) return '9:25 快照'
+  return ''
+})
+
+function spillPeersOf(sectorKey) {
+  if (!sectorKey) return []
+  return spillBoard.value.filter((x) => x && x.sectorKey === sectorKey)
+}
 const tailPlanOpen = ref('')
 const tailChipClass = computed(() => {
   const status = tailBoard.value ? tailBoard.value.status : ''
@@ -784,6 +801,45 @@ onBeforeUnmount(() => {
           <span class="chip chip--warn">画像构建中</span>
           <p>老龙头画像还在回溯历史样本，当前画像匹配只使用基础规则。</p>
         </div>
+
+        <section v-if="sectorStrong.length" class="strong-sector-band">
+          <header class="ssb-head">
+            <span class="chip chip--blue">竞价强势板块</span>
+            <b>{{ sectorStrong.length }} 个板块 · 核心贴板 ≥2</b>
+            <span v-if="sectorStrongStage" class="chip chip--gold ssb-stage">{{ sectorStrongStage }}</span>
+            <span v-if="auction.market && auction.market.now" class="ssb-clock mono">{{ auction.market.now }}</span>
+          </header>
+          <div class="ssb-list">
+            <div v-for="s in sectorStrong" :key="s.sectorKey || s.sector" class="ssb-row">
+              <div class="ssb-row-top">
+                <b>{{ s.sector }}</b>
+                <span class="chip chip--gold">{{ s.coreCount }} 只核心贴板</span>
+                <span v-if="s.sectorReady" class="chip chip--dim">板块三关</span>
+                <span v-else-if="s.sectorTodayCount != null" class="chip chip--dim">板块涨停 {{ s.sectorTodayCount }} 家</span>
+                <span v-if="spillPeersOf(s.sectorKey).length" class="chip chip--blue">
+                  溢出观察 {{ spillPeersOf(s.sectorKey).length }} 只
+                </span>
+              </div>
+              <p class="ssb-cores">
+                <template v-for="(c, ci) in s.cores" :key="c.code">
+                  <span v-if="ci" class="ssb-sep">、</span>
+                  <b>{{ c.name }}</b>
+                  <span class="mono">{{ fmtPct(c.pct, { digits: 1 }) }}</span>
+                  <span v-if="c.sealFund != null" class="ssb-fund mono">封 {{ fmtMoney(c.sealFund, { sign: false }) }}</span>
+                </template>
+              </p>
+              <p v-if="spillPeersOf(s.sectorKey).length" class="ssb-peers">
+                还能买的：
+                <span v-for="p in spillPeersOf(s.sectorKey)" :key="p.code" class="ssb-peer">
+                  {{ p.name }} <span class="mono">{{ fmtPct(p.pct, { digits: 1 }) }}</span>
+                </span>
+              </p>
+            </div>
+          </div>
+          <p class="ssb-note">
+            核心一字只说明板块资金态度，不是买点；溢出观察是否有效，要看 9:30 后能否站稳竞价价。本横幅不改变严格三关与空仓结论。
+          </p>
+        </section>
 
         <AlertRecommendations v-if="auction.active || recommendationTotal" :live="recommendationLive" />
 
@@ -2392,6 +2448,115 @@ onBeforeUnmount(() => {
   margin: 7px 0 0;
   font-size: 10.5px;
   line-height: 1.6;
+  color: var(--dim);
+}
+
+/* ---------- auction strong sectors ---------- */
+
+.strong-sector-band {
+  margin-top: 12px;
+  padding: 11px 12px 10px;
+  border-radius: 16px;
+  border: 1px solid rgba(96, 165, 250, 0.38);
+  background:
+    radial-gradient(120% 130% at 100% 0%, rgba(96, 165, 250, 0.13), transparent 60%),
+    linear-gradient(158deg, rgba(16, 24, 40, 0.96), rgba(9, 13, 20, 0.96));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 0 26px rgba(96, 165, 250, 0.08);
+}
+
+.ssb-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 7px;
+}
+
+.ssb-head > b {
+  font-size: 12.5px;
+  letter-spacing: 0.02em;
+  color: #a9c9fb;
+}
+
+.ssb-stage {
+  font-size: 9.5px;
+  line-height: 16px;
+  padding: 0 5px;
+  white-space: nowrap;
+}
+
+.ssb-clock {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--dim);
+  letter-spacing: 0.03em;
+}
+
+.ssb-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 9px;
+}
+
+.ssb-row {
+  padding: 8px 9px;
+  border-radius: 10px;
+  border: 1px solid rgba(96, 165, 250, 0.22);
+  background: rgba(96, 165, 250, 0.05);
+}
+
+.ssb-row-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 7px;
+  font-size: 11.5px;
+  color: var(--text-soft);
+}
+
+.ssb-row-top > b {
+  font-size: 13px;
+  color: #a9c9fb;
+}
+
+.ssb-cores {
+  margin: 5px 0 0;
+  font-size: 10.5px;
+  line-height: 1.65;
+  color: var(--dim);
+}
+
+.ssb-cores b {
+  margin-right: 2px;
+  color: var(--text-soft);
+}
+
+.ssb-sep {
+  color: rgba(255, 255, 255, 0.2);
+}
+
+.ssb-fund {
+  margin-left: 3px;
+  color: var(--gold);
+}
+
+.ssb-peers {
+  margin: 4px 0 0;
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: #8fb8f8;
+}
+
+.ssb-peer {
+  margin-right: 7px;
+  white-space: nowrap;
+}
+
+.ssb-note {
+  margin: 7px 0 0;
+  padding-top: 6px;
+  border-top: 1px solid rgba(96, 165, 250, 0.14);
+  font-size: 10px;
+  line-height: 1.55;
   color: var(--dim);
 }
 

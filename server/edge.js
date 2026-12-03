@@ -2804,6 +2804,7 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
       alertBoard: [],
       alertBoardReady: false,
       reversalBoard: [],
+      sectorStrong: [],
       spillBoard: [],
       spillMeta: spillEmptyMeta(stage.key, '非交易时段不计算板块溢出；只在 9:25–9:30 竞价定稿后生成。'),
       reversalWatch: reversalPeek
@@ -3449,6 +3450,19 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     (a, b) => b.score - a.score || (b.nodeScore || 0) - (a.nodeScore || 0)
   )
   const primaryStrong = strong.filter((x) => !x.tailScan)
+  /* 竞价强势板块：9:20 锁单后即统计，同板块 ≥2 只核心贴板；页面横幅与预警标注共用 */
+  const sectorStrong = buildSectorStrong(primaryStrong, { stage, sectorByKey })
+  const sectorStrongByKey = new Map(sectorStrong.map((s) => [s.sectorKey, s]))
+  const annotateSectorSeal = (rows) =>
+    (rows || []).map((r) => {
+      const hit = sectorStrongByKey.get(spillCoreKey(r))
+      if (!hit) return r
+      return {
+        ...r,
+        sectorSealCount: hit.coreCount,
+        sectorSealNames: hit.cores.map((x) => x.name).join('、')
+      }
+    })
   const top = primaryStrong
     .filter((x) => x.status !== 'drop')
     .slice(0, 5)
@@ -3456,8 +3470,12 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
   const strongCount = top.filter((x) => x.status === 'confirm').length
   const watchCount = top.filter((x) => x.status === 'watch').length
   /* 预警榜不看综合分前五：只看“未封板、还能买”的合格票，按预警分从强到弱 */
-  const alertBoard = buildAlertBoard(primaryStrong, { stage, tradeDate, now })
-  const reversalBoard = buildReversalBoard(primaryStrong, { stage, tradeDate, now, alertBoard })
+  const alertBoard = annotateSectorSeal(
+    buildAlertBoard(primaryStrong, { stage, tradeDate, now })
+  )
+  const reversalBoard = annotateSectorSeal(
+    buildReversalBoard(primaryStrong, { stage, tradeDate, now, alertBoard })
+  )
   /* 板块溢出观察：核心一字封死、严格榜又买不进时，给同板块还能买的强势票一个独立观察层。
    * 必须在 alert/reversal 之后算，先扣掉已进严格榜的票，避免同一只票两种身份。 */
   const spillTaken = new Set(
@@ -3518,6 +3536,11 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
   if (!profile) notes.push('老龙头画像尚未构建完成，本次评分只使用基础规则。')
   if (stage.key === 'trial') notes.push('试撮阶段的数据会撤单、重挂，任何结论都必须等到 9:20 之后复核。')
   if (stage.key === 'final') notes.push('竞价定稿后仍需看 9:30 后是否放量承接；高开低走按失败处理。')
+  if (['locked', 'final'].includes(stage.key)) {
+    notes.push(
+      '「竞价强势板块」按同板块 ≥2 只核心贴在涨停价统计（竞价额 ≥500 万），9:20 锁单后才显示；它只说明板块资金态度，不等于三关通过，也不改变空仓结论。'
+    )
+  }
   notes.push(
     '尾盘超预期只在 14:30–15:00 计算：只筛今天没涨停、仍在低位/中位、收盘走强、板块有涨停核心的票，最多 3 只；它不是隔夜三强，也不进入条件单草稿。'
   )
@@ -3560,6 +3583,7 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     candidates: top,
     alertBoard,
     reversalBoard,
+    sectorStrong,
     spillBoard: spill.board,
     spillMeta: spill.meta,
     reversalWatch: reversal
@@ -4767,6 +4791,64 @@ function spillEmptyMeta(stageKey, note) {
   }
 }
 
+/* 同板块贴板核心分组：竞价强势板块、预警标注与溢出榜共用一套口径 */
+function sealCoreGroupsOf(items, sectorByKey) {
+  const groups = new Map()
+  const list = Array.isArray(items) ? items : []
+  const sectorMap = sectorByKey || new Map()
+  for (const x of list) {
+    if (!isSpillCore(x)) continue
+    const key = spillCoreKey(x)
+    if (!groups.has(key)) {
+      groups.set(key, {
+        key,
+        sector: sectorMap.get(key) || null,
+        cores: []
+      })
+    }
+    groups.get(key).cores.push(x)
+  }
+  return groups
+}
+
+function buildSectorStrong(items, { stage, sectorByKey } = {}) {
+  const stageKey = (stage && stage.key) || 'off'
+  /* 试撮可撤单，不把 9:15–9:20 的挂单当成板块强度 */
+  if (!['locked', 'final'].includes(stageKey)) return []
+  const groups = sealCoreGroupsOf(items, sectorByKey)
+  return Array.from(groups.values())
+    .filter((g) => g.cores.length >= SPILL_TRIGGER_CORES)
+    .sort(
+      (a, b) =>
+        b.cores.length - a.cores.length ||
+        num(b.sector && b.sector.heat, 0) - num(a.sector && a.sector.heat, 0) ||
+        Math.max(...b.cores.map((x) => num(x.amount, 0))) -
+          Math.max(...a.cores.map((x) => num(x.amount, 0)))
+    )
+    .slice(0, SPILL_MAX_SECTORS)
+    .map((g) => ({
+      sector: g.sector ? g.sector.name : g.key,
+      sectorKey: g.key,
+      boardCode: g.sector && g.sector.board ? g.sector.board.code : null,
+      sectorHeat: g.sector ? g.sector.heat : null,
+      sectorTodayCount: g.sector ? g.sector.todayCount : null,
+      sectorReady: !!(g.sector && g.sector.dataReady),
+      coreCount: g.cores.length,
+      cores: g.cores
+        .slice()
+        .sort((a, b) => num(b.amount, 0) - num(a.amount, 0))
+        .slice(0, 4)
+        .map((x) => ({
+          code: x.code,
+          name: x.name,
+          pct: x.pct,
+          amount: x.amount == null ? null : x.amount,
+          sealFund: x.sealFund == null ? null : x.sealFund,
+          firstSealLabel: x.firstSealLabel || '--:--'
+        }))
+    }))
+}
+
 async function buildSpillBoard(
   items,
   {
@@ -4798,19 +4880,7 @@ async function buildSpillBoard(
   const takenCodes = taken || new Set()
 
   /* 1）先找“同板块 ≥2 只核心封在涨停价”的板块 */
-  const groups = new Map()
-  for (const x of list) {
-    if (!isSpillCore(x)) continue
-    const key = spillCoreKey(x)
-    if (!groups.has(key)) {
-      groups.set(key, {
-        key,
-        sector: sectorMap.get(key) || null,
-        cores: []
-      })
-    }
-    groups.get(key).cores.push(x)
-  }
+  const groups = sealCoreGroupsOf(list, sectorMap)
   const triggers = Array.from(groups.values())
     .filter((g) => g.cores.length >= SPILL_TRIGGER_CORES)
     .sort(
@@ -4978,6 +5048,8 @@ async function buildSpillBoard(
         watchOnly: true,
         spillCoreCount: group.cores.length,
         spillCoreNames: coreRows.map((x) => x.name).join('、'),
+        sectorSealCount: group.cores.length,
+        sectorSealNames: coreRows.map((x) => x.name).join('、'),
         tags: Array.from(
           new Set([
             '核心一字',
@@ -5660,6 +5732,7 @@ module.exports = {
   buildAlertBoard,
   buildReversalBoard,
   buildSpillBoard,
+  buildSectorStrong,
   buildTailBoard,
   tailBoardFromSnapshot,
   readTailSnapshot,
