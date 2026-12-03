@@ -684,6 +684,13 @@ function buildMainline({
       quality,
       stageKey: stage.key
     })
+    /* 盘前卡要展示“这条链昨天有哪些票”，不只给龙一 / 补涨；最多 12 只，按高度与封板质量排 */
+    const members = todayRow.stocks
+      .filter((s) => s && isMainBoard(s.code, s.name))
+      .slice()
+      .sort(sortByHeight)
+      .slice(0, 12)
+      .map((s) => roleOf(s, 'member'))
     const evidence = [
       `今日 ${stage.today} 家涨停，覆盖 ${branches.length} 个行业；最高 ${todayRow.maxBoard} 板`
     ]
@@ -709,7 +716,7 @@ function buildMainline({
     if (todayRow.maxBoard >= 6 && roles && roles.space[0] && roles.space[0].blowCount >= 3) {
       risks.push(`最高 ${todayRow.maxBoard} 板炸板多，空间高度不稳`)
     }
-    if (roles && roles.space.some((x) => x.oneWord)) {
+    if (roles && roles.space.some((x) => x.lbc === todayRow.maxBoard && x.oneWord)) {
       risks.push('空间板一字 / 秒板，实际买不到')
     }
     if (quality < 0.5) risks.push('今日封板质量一般，炸板 / 薄封偏多')
@@ -728,6 +735,8 @@ function buildMainline({
       prevCount: stage.prev,
       peakBefore: stage.peakBefore,
       maxBoard: todayRow.maxBoard,
+      memberCount: todayRow.codes.size,
+      members,
       ladder,
       quality: round(quality, 2),
       series: dates.map((date, i) => ({

@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ScoreRing from '../components/ScoreRing.vue'
 import AlertRecommendations from '../components/AlertRecommendations.vue'
+import PremarketCards from '../components/PremarketCards.vue'
 import { getAuction, getDragonProfile, getOvernight } from '../lib/api'
 import { catalystType, isCatalystValid, useCatalysts } from '../lib/catalysts'
 import { currentRecommendations, ingestRecommendations, pastRecommendations } from '../lib/alerts'
@@ -183,6 +184,8 @@ const auctionWatch = computed(
 const auctionStage = computed(() => (auction.value && auction.value.stage) || null)
 const auctionActive = computed(() => !!(auction.value && auction.value.active))
 const auctionIsIntraday = computed(() => !!(auction.value && auction.value.intraday))
+/* 盘前主线卡：昨日收盘聚类 + 今日竞价 + 新闻线索；盘中不渲染 */
+const premarket = computed(() => (auction.value && auction.value.premarket) || null)
 
 /* 尾盘超预期：14:30–15:00 的中低位未涨停明日观察榜，和隔夜三强分开 */
 const tailBoard = computed(() => (auction.value && auction.value.tail) || null)
@@ -801,6 +804,8 @@ onBeforeUnmount(() => {
           <span class="chip chip--warn">画像构建中</span>
           <p>老龙头画像还在回溯历史样本，当前画像匹配只使用基础规则。</p>
         </div>
+
+        <PremarketCards v-if="premarket" :premarket="premarket" />
 
         <section v-if="sectorStrong.length" class="strong-sector-band">
           <header class="ssb-head">

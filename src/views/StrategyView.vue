@@ -703,6 +703,20 @@ const currentGate = computed(() => props.dashboard && props.dashboard.gate)
             </div>
           </div>
         </div>
+        <div class="strategy-item">
+          <span class="strategy-no">05</span>
+          <div class="strategy-body">
+            <h4>盘前主线卡：昨日收盘 + 今日竞价 + 新闻线索</h4>
+            <p>
+              9:30 前卡片固定用“已收盘的上一交易日”涨停池聚类，避免把今天 9:25 刚出现的一字板当成昨日主线。
+              9:15–9:25 只叠加真实竞价涨跌幅，标注试撮 / 锁单 / 定稿；新闻来自东方财富公开搜索与 7×24，
+              只做线索，不核验真假与受益逻辑，也不因“有新闻”就升级为可买。
+            </p>
+            <div class="check-map">
+              卡片不改变严格三关与空仓结论：三关未过时，再像主线的链也只做观察；竞价高开只是门票，9:30 后承接才决定是否参与。
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 

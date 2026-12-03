@@ -41,6 +41,8 @@ const {
   ensureReversalWatch
 } = require('./reversal-watch')
 const { recordReversalSignals } = require('./rec-ledger')
+const { buildMainline } = require('./mainline')
+const { getClusterCatalysts, getTopNews, ensureNews, newsMeta } = require('./news')
 const {
   peekPromotionCalibration,
   publicCalibration,
@@ -2758,6 +2760,240 @@ function auctionPathLabel(p) {
   return `${p.firstAt} 起 ${sign(p.firstPct)} → 现在 ${sign(p.lastPct)}`
 }
 
+/* ------------------------------------------------------------------ *
+ * 盘前主线卡：昨日收盘主线 + 今日竞价强弱 + 新闻线索
+ *  - 只描述事实与条件，不写“必涨”“催化确定”这类结论
+ *  - 新闻只做线索，真假 / 受益逻辑 / 是否被资金认可仍须人工核验
+ *  - 不改变严格三关：卡片再强，三关未过仍按空仓 / 观察处理
+ * ------------------------------------------------------------------ */
+
+const PREMARKET_PLAN = {
+  main: '主升看核心承接：高开 2–5%、竞价额达到昨日成交 3% 才跟；冲高不封不追。',
+  revival: '二波第一天一致性强，只做核心，不接高开 >7% 的加速。',
+  seed: '首日爆发只有广度没有高度，等 2 板确认；不把首板潮当主线。',
+  ferment: '发酵中看核心能否继续晋级；核心竞价转弱就放弃。',
+  rebound: '退潮反抽不是新主线，只观察，不接力。',
+  fade: '退潮期不接飞刀，等情绪修复。',
+  watch: '观察层：等竞价与开盘承接确认，不提前下单。',
+  quiet: '冷清，不硬凑。'
+}
+
+let premarketBaseCache = { key: '', at: 0, data: null }
+const PREMARKET_BASE_TTL = 10 * 60 * 1000
+
+function ladderTextOf(ladder) {
+  if (!ladder) return '梯队未知'
+  const high = num(ladder.high, 0)
+  const mid = num(ladder.mid, 0)
+  const first = num(ladder.first, 0)
+  if (ladder.complete) return `梯队完整（3板+ ${high} / 2板 ${mid} / 首板 ${first}）`
+  if (high && !mid) return `有 ${high} 家 3 板+，但 2 板断层`
+  if (!high && mid) return `无 3 板，2 板 ${mid} 家`
+  if (!high && !mid) return '全是首板，没有连板高度'
+  return `3板+ ${high} / 2板 ${mid} / 首板 ${first}`
+}
+
+/* 盘前卡必须用“已收盘的上一交易日”，不能把 9:25 刚写进涨停池的今日一字当成昨日主线 */
+async function loadPremarketBase(dashboard, now) {
+  const today = dateStamp(now)
+  const market = marketStatus(now)
+  const latest = await getLatestTradingPool(today)
+  if (!latest || !latest.items || !latest.items.length) return null
+
+  let settled = latest
+  if (
+    latest.date === today &&
+    ['preopen', 'auction', 'waiting'].includes(market.key)
+  ) {
+    const prev = await getPrevTradingPool(today)
+    if (!prev || !prev.items || !prev.items.length) return null
+    settled = prev
+  }
+
+  if (
+    premarketBaseCache.key === settled.date &&
+    Date.now() - premarketBaseCache.at < PREMARKET_BASE_TTL &&
+    premarketBaseCache.data
+  ) {
+    return premarketBaseCache.data
+  }
+
+  const prev = await getPrevTradingPool(settled.date)
+  const mainline = buildMainline({
+    pool: settled.items,
+    prevPool: prev && prev.items ? prev.items : [],
+    tradeDate: settled.date,
+    prevTradeDate: prev ? prev.date : null,
+    sectors: (dashboard.sectors && dashboard.sectors.all) || [],
+    calibration: peekPromotionCalibration()
+  })
+  if (!mainline) return null
+
+  const data = { settled, prev: prev || null, mainline }
+  premarketBaseCache = { key: settled.date, at: Date.now(), data }
+  return data
+}
+
+async function buildPremarket({ dashboard, stage, live = [], now = beijingNow() }) {
+  if (!stage || stage.key === 'intraday') return null
+  let base = null
+  try {
+    base = await loadPremarketBase(dashboard, now)
+  } catch (err) {
+    return null
+  }
+  if (!base || !base.mainline || !base.mainline.clusters.length) return null
+
+  const clusters = base.mainline.clusters.slice(0, 4)
+  const [meta, ...newsLists] = await Promise.all([
+    ensureNews(1200),
+    ...clusters.map((c) => getClusterCatalysts(c.key, 1200).catch(() => []))
+  ])
+
+  const liveMap = new Map((live || []).map((x) => [x.code, x]))
+  const today = dateStamp(now)
+  const dayWord = base.settled.date === today ? '今日' : '昨日'
+  const preview = stage.key === 'off'
+  /* 分支名 → 板块 key：前端据此把人工核验过的催化挂到盘前卡上 */
+  const sectorKeyByName = new Map(
+    ((dashboard.sectors && dashboard.sectors.all) || []).map((s) => [s.name, s.key])
+  )
+
+  const cards = clusters.map((c, idx) => {
+    const members = (c.members || [])
+      .map((m) => {
+        const q = liveMap.get(m.code)
+        const pct = q && Number.isFinite(q.pct) ? round(q.pct, 2) : null
+        return {
+          code: m.code,
+          name: m.name,
+          sector: m.sector,
+          lbc: m.lbc,
+          amount: m.amount,
+          turnover: m.turnover,
+          oneWord: !!m.oneWord,
+          buyable: !!m.buyable,
+          sealFund: m.sealFund,
+          firstSealLabel: m.firstSealLabel,
+          blowCount: m.blowCount,
+          pct
+        }
+      })
+      .sort(
+        (a, b) =>
+          num(b.lbc, 1) - num(a.lbc, 1) ||
+          num(b.amount, 0) - num(a.amount, 0)
+      )
+
+    const quoted = members.filter((m) => m.pct != null)
+    const strong = quoted.filter((m) => m.pct >= 2)
+    const weak = quoted.filter((m) => m.pct <= -2)
+    const nearLimit = quoted.filter((m) => m.pct >= 9.5)
+    const leaderCode = c.roles && c.roles.leader ? c.roles.leader.code : null
+    const core =
+      members.find((m) => m.code === leaderCode) || quoted[0] || members[0] || null
+
+    let auctionLine
+    if (preview) {
+      auctionLine = `明日竞价重点：核心能否高开 2–5%、竞价额是否达到${dayWord}成交的 3%；不满足就放弃。`
+    } else if (!quoted.length) {
+      auctionLine =
+        stage.key === 'preopen'
+          ? '今日竞价未开始：9:20 后看核心是否高开 2–5%、竞价额是否达到昨日成交的 3%。'
+          : '今日竞价行情尚未覆盖核心池：不猜方向，等 9:20 后再看真实挂单。'
+    } else {
+      const tag =
+        stage.key === 'trial'
+          ? '9:15 试撮，可撤单'
+          : stage.key === 'locked'
+            ? '9:20 锁单'
+            : stage.key === 'final'
+              ? '9:25 定稿'
+              : stage.label
+      auctionLine =
+        `今日竞价（${tag}）：核心池 ${quoted.length}/${members.length} 只有效，` +
+        `${strong.length} 只高开 ≥2%，${weak.length} 只低开 ≤-2%` +
+        `${nearLimit.length ? `，${nearLimit.length} 只贴涨停` : ''}` +
+        `${core && core.pct != null ? `；核心 ${core.name} ${core.pct > 0 ? '+' : ''}${core.pct}%` : ''}。`
+    }
+
+    return {
+      key: c.key,
+      label: c.label,
+      stage: c.stage,
+      stageLabel: c.stageLabel,
+      stageTone: c.stageTone,
+      score: c.score,
+      todayCount: c.todayCount,
+      prevCount: c.prevCount,
+      maxBoard: c.maxBoard,
+      memberCount: c.memberCount || members.length,
+      ladder: c.ladder,
+      branches: (c.branches || []).map((b) => ({
+        name: b.name,
+        key: sectorKeyByName.get(b.name) || null
+      })),
+      members,
+      catalysts: newsLists[idx] || [],
+      stageText: `${dayWord} ${c.todayCount} 家涨停（前日 ${c.prevCount} 家），最高 ${c.maxBoard} 板，${ladderTextOf(c.ladder)}。${auctionLine}`,
+      plan: PREMARKET_PLAN[c.stage] || PREMARKET_PLAN.watch,
+      risks: (c.risks || []).slice(0, 2),
+      roles: {
+        leader: c.roles && c.roles.leader
+          ? { name: c.roles.leader.name, code: c.roles.leader.code }
+          : null,
+        companion: c.roles && c.roles.companion
+          ? { name: c.roles.companion.name, code: c.roles.companion.code }
+          : null
+      },
+      auction: {
+        quoted: quoted.length,
+        strong: strong.length,
+        weak: weak.length,
+        nearLimit: nearLimit.length,
+        core: core ? { name: core.name, pct: core.pct, lbc: core.lbc } : null
+      }
+    }
+  })
+
+  let mode = 'preview'
+  let modeLabel = '明日盘前预演'
+  let note =
+    '收盘定稿后生成，明早 9:15 前按此准备；竞价开始后以实时承接为准，不提前下单。'
+  if (stage.key === 'preopen') {
+    mode = 'preopen'
+    modeLabel = '9:15 前'
+    note = '竞价未开始：先看昨日主线与新闻线索，9:20 后再看真实挂单。'
+  } else if (stage.key === 'trial') {
+    mode = 'trial'
+    modeLabel = '9:15 试撮'
+    note = '9:15–9:20 可撤单，价格与匹配量不作数；只记录方向，不当确认。'
+  } else if (stage.key === 'locked') {
+    mode = 'locked'
+    modeLabel = '9:20 锁单'
+    note = '9:20–9:25 不可撤单，竞价参考价值最高，但仍要 9:30 承接确认。'
+  } else if (stage.key === 'final') {
+    mode = 'final'
+    modeLabel = '9:25 定稿'
+    note = '竞价已定稿：高开只是起点，9:30 后承接才决定是否参与。'
+  }
+
+  return {
+    mode,
+    modeLabel,
+    asOf: hhmm(now),
+    tradeDate: base.settled.date,
+    tradeDateLabel: base.mainline.tradeDateLabel,
+    dayWord,
+    cards,
+    topNews: getTopNews(5),
+    newsAt: meta ? meta.at : null,
+    newsError: meta ? meta.error : '',
+    note,
+    source: '昨日涨停池 + 链级聚类 + 东方财富新闻搜索 / 7x24；新闻未核验'
+  }
+}
+
 async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
   const market = marketStatus(now)
   const stage = auctionStage(market)
@@ -2781,6 +3017,7 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
   const reversalPeek = peekReversalWatch()
 
   if (!stage.active) {
+    const premarket = await buildPremarket({ dashboard, stage, live: [], now })
     return {
       ok: true,
       generatedAt: new Date().toISOString(),
@@ -2805,6 +3042,7 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
       alertBoardReady: false,
       reversalBoard: [],
       sectorStrong: [],
+      premarket,
       spillBoard: [],
       spillMeta: spillEmptyMeta(stage.key, '非交易时段不计算板块溢出；只在 9:25–9:30 竞价定稿后生成。'),
       reversalWatch: reversalPeek
@@ -3560,6 +3798,8 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
   notes.push('推荐与预警时间由服务端首次出现时刻记录，页面刷新后仍保留；预警分与实时分不是同一口径。')
   notes.push('节点标签只说明连板梯队地位（空间 / 卡位 / 转势 / 跟随），不改变竞价硬条件和仓位纪律。')
 
+  const premarket = await buildPremarket({ dashboard, stage, live, now })
+
   return {
     ok: true,
     generatedAt: new Date().toISOString(),
@@ -3584,6 +3824,7 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     alertBoard,
     reversalBoard,
     sectorStrong,
+    premarket,
     spillBoard: spill.board,
     spillMeta: spill.meta,
     reversalWatch: reversal
