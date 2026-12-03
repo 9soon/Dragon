@@ -447,13 +447,19 @@ function notifyDesktop(alert) {
     const n = new Notification(
       alert.tailSummary
         ? `尾盘超预期 · 明日观察 · ${alert.names.length} 只`
-        : `${alert.reversal ? '竞价反包' : alert.intraday ? '盘中预警' : '竞价预警'} · ${alert.actionable ? '可执行' : '观察'} · ${alert.name}`,
+        : alert.spillSummary
+          ? `板块溢出观察 · 非三关 · ${alert.names.length} 只`
+          : alert.spill
+            ? `板块溢出观察 · 非三关 · ${alert.name}`
+            : `${alert.reversal ? '竞价反包' : alert.intraday ? '盘中预警' : '竞价预警'} · ${alert.actionable ? '可执行' : '观察'} · ${alert.name}`,
       {
         body: alert.tailSummary
           ? `${alert.names.join('、')}\n只作明日观察，不是隔夜三强，也不是买入指令。`
-          : `${alert.sector} · ${alert.statusLabel} · 预警分 ${alert.score}\n${
-              alert.reasons[0] || ''
-            }`,
+          : alert.spill
+            ? `${alert.sector} · 同板块套利观察 · 溢出分 ${alert.score}\n核心一字买不进，跟风票可能冲高回落；不构成买入指令。`
+            : `${alert.sector} · ${alert.statusLabel} · 预警分 ${alert.score}\n${
+                alert.reasons[0] || ''
+              }`,
         tag: alert.key,
         silent: true
       }
@@ -481,6 +487,7 @@ function makeAlert(x, payload, key, cat) {
   const win = payload.window || null
   const alertScore = x.alertScore != null ? Number(x.alertScore) : Number(x.score)
   const intraday = !!payload.intraday || x.alertMode === 'intraday'
+  const spill = x.alertMode === 'auction-spill' || !!x.watchOnly
   return {
     id: `${key}:${at}`,
     key,
@@ -520,7 +527,7 @@ function makeAlert(x, payload, key, cat) {
     score: Number.isFinite(alertScore) ? alertScore : x.score,
     alertScore: x.alertScore != null ? alertScore : null,
     auctionScore: x.score,
-    scoreLabel: '预警分',
+    scoreLabel: spill ? '溢出分' : '预警分',
     geneScore: x.geneScore,
     nodeLabel: x.nodeLabel,
     statusLabel:
@@ -531,6 +538,8 @@ function makeAlert(x, payload, key, cat) {
     windowLabel: win ? win.label : '',
     alertMode: x.alertMode || (intraday ? 'intraday' : 'auction'),
     reversal: x.alertMode === 'auction-reversal',
+    spill,
+    watchOnly: spill,
     pathLabel: x.pathLabel || '',
     prevPct: x.prevPct == null ? null : x.prevPct,
     runPct: x.runPct == null ? null : x.runPct,
@@ -541,14 +550,16 @@ function makeAlert(x, payload, key, cat) {
     reasons: Array.isArray(x.reasons) ? x.reasons.slice(0, 4) : [],
     risks: Array.isArray(x.risks) ? x.risks.slice(0, 3) : [],
     catalyst: cat,
-    /* 催化有效只是必要条件；板块三关未过仍是观察，不静默放宽 */
-    actionable: cat.state === 'valid' && !!x.sectorReady,
+    /* 催化有效只是必要条件；板块三关未过仍是观察，不静默放宽。
+     * 板块溢出是独立观察层，无论催化是否核验都不设“可执行”。 */
+    actionable: !spill && cat.state === 'valid' && !!x.sectorReady,
     read: false
   }
 }
 
 function buildSummary(alerts, payload) {
   const at = Date.now()
+  const spillCount = alerts.filter((x) => x.spill).length
   return {
     id: `summary:${at}`,
     summary: true,
@@ -561,6 +572,8 @@ function buildSummary(alerts, payload) {
     intraday: !!payload.intraday,
     statusLabel: payload.intraday ? '盘中快照' : '竞价快照',
     reversalCount: alerts.filter((x) => x.reversal).length,
+    spillCount,
+    spillSummary: spillCount > 0 && spillCount === alerts.length,
     names: alerts.map((x) => `${x.name} ${x.score}`),
     actionableCount: alerts.filter((x) => x.actionable).length,
     pendingCount: alerts.filter((x) => !x.actionable).length,

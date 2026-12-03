@@ -751,6 +751,48 @@ async function getSharedAuction() {
   }
 }
 
+/* 9:30 后竞价视角切到盘中：板块溢出只回放当日 9:25 定稿快照，不新增、不弹窗 */
+let spillSnapshotCache = { date: '', payload: null }
+function readSpillFinalSnapshot(tradeDate) {
+  if (!tradeDate) return null
+  if (spillSnapshotCache.date === tradeDate) return spillSnapshotCache.payload
+  let payload = null
+  try {
+    const dir = path.join(CACHE_DIR, 'auction-snapshots')
+    const files = fs
+      .readdirSync(dir)
+      .filter((f) => f.startsWith(`${tradeDate}-`) && f.endsWith('.json'))
+      .sort()
+      .reverse()
+    for (const file of files) {
+      try {
+        const snap = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'))
+        if (
+          snap &&
+          snap.stage &&
+          snap.stage.key === 'final' &&
+          snap.spillMeta &&
+          Array.isArray(snap.spillBoard)
+        ) {
+          payload = {
+            board: snap.spillBoard,
+            meta: snap.spillMeta,
+            capturedAt: snap.capturedAt || null,
+            time: file.slice(tradeDate.length + 1, tradeDate.length + 5)
+          }
+          break
+        }
+      } catch (err) {
+        /* 跳过损坏快照 */
+      }
+    }
+  } catch (err) {
+    payload = null
+  }
+  if (payload) spillSnapshotCache = { date: tradeDate, payload }
+  return payload
+}
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -872,7 +914,31 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === '/api/auction') {
       const data = await getSharedAuction()
-      sendJson(res, 200, data)
+      let payload = data
+      if (
+        data &&
+        data.active &&
+        data.intraday &&
+        !(Array.isArray(data.spillBoard) && data.spillBoard.length)
+      ) {
+        const snap = readSpillFinalSnapshot(data.tradeDate)
+        if (snap) {
+          const hh = snap.time
+            ? `${snap.time.slice(0, 2)}:${snap.time.slice(2)}`
+            : '9:25'
+          payload = {
+            ...data,
+            spillBoard: snap.board,
+            spillMeta: {
+              ...snap.meta,
+              ready: false,
+              snapshot: true,
+              note: `${hh} 定稿快照，盘中只跟踪失效、不再新增：9:30 后跌破竞价价、或板块核心炸板，按失效处理。`
+            }
+          }
+        }
+      }
+      sendJson(res, 200, payload)
       return
     }
 
@@ -1051,6 +1117,9 @@ server.listen(PORT, '0.0.0.0', () => {
             stage: auction.stage,
             boardReady: auction.alertBoardReady,
             alertBoard: auction.alertBoard,
+            reversalBoard: auction.reversalBoard,
+            spillBoard: auction.spillBoard,
+            spillMeta: auction.spillMeta,
             alertFunnel: auction.alertFunnel,
             candidates: (auction.candidates || []).slice(0, 8).map((x) => ({
               code: x.code,

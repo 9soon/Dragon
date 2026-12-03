@@ -394,9 +394,9 @@ function verify(item) {
         <span
           v-if="item.recommendTime && item.recommendTime !== item.time"
           class="ae-time mono"
-        >推荐 {{ item.recommendTime }}</span>
-        <span class="chip" :class="item.test ? 'chip--blue' : item.actionable ? 'chip--red' : 'chip--warn'">
-          {{ item.test ? '弹窗自检' : item.actionable ? '可执行预警' : '观察预警' }}
+        >{{ item.spill ? '标记' : '推荐' }} {{ item.recommendTime }}</span>
+        <span class="chip" :class="item.test ? 'chip--blue' : item.spill ? 'chip--blue' : item.actionable ? 'chip--red' : 'chip--warn'">
+          {{ item.test ? '弹窗自检' : item.spill ? '溢出观察 · 非三关' : item.actionable ? '可执行预警' : '观察预警' }}
         </span>
         <span v-if="item.statusLabel" class="chip chip--dim">{{ item.statusLabel }}</span>
       </div>
@@ -415,12 +415,12 @@ function verify(item) {
         </div>
         <div class="ae-score">
           <b>{{ item.score }}</b>
-          <small>预警分</small>
+          <small>{{ item.spill ? '溢出分' : '预警分' }}</small>
         </div>
       </div>
 
       <div class="ae-meta">
-        <span v-if="item.catalyst" class="chip" :class="item.actionable ? 'chip--gold' : 'chip--warn'">
+        <span v-if="item.catalyst && !item.spill" class="chip" :class="item.actionable ? 'chip--gold' : 'chip--warn'">
           {{ item.catalyst.label }}
         </span>
         <span v-if="item.pct != null" class="mono" :class="pctTone(item.pct)">
@@ -445,7 +445,7 @@ function verify(item) {
         <p>! {{ item.risks[0] }}</p>
       </div>
 
-      <div v-if="item.sectorKey && !item.test" class="ae-actions">
+      <div v-if="item.sectorKey && !item.test && !item.spill" class="ae-actions">
         <button class="btn btn--sm btn--ghost" @click="verify(item)">去核验 {{ item.sector }}</button>
       </div>
     </article>
@@ -460,6 +460,7 @@ function verify(item) {
         <li>推荐榜按预警分从强到弱最多 3 只；每轮最多弹预警分最高的 1 只，不批量轰炸。</li>
         <li>竞价预警分 = 基因 50% + 竞价强度 30% + 板块 12% + 昨日涨停池 8%；盘中预警分 = 基因 45% + 近板强度 25% + 量比 15% + 板块 10% + 昨日涨停池 5%，都与榜单综合分不是同一口径。</li>
         <li>尾盘超预期只在 14:30–15:00 计算：只从中低位活跃股里筛今天没涨停、涨幅 0.5%–6.5%、距涨停 ≥3 点、收盘位置 ≥65%、成交 ≥5000 万、换手 ≤25%、板块有涨停核心的票，最多 3 只；贴板 / 高位连板 / 涨停池炸板票直接剔除，只作明日观察，不进入隔夜三强或条件单草稿，每天最多弹一次汇总。</li>
+        <li>板块溢出观察只在 9:25–9:30 定稿后计算：同板块 ≥2 只核心封在涨停价（竞价额 ≥500 万）才触发；只找同板块未封、+2.5% ~ +7%、距涨停 ≥1.5 点、竞价额 ≥800 万的票，最多 3 只，严格榜为空时才弹。它是观察层，不是三关推荐，不占推荐名额，也不改变空仓结论。</li>
         <li>推荐与预警时间保存在浏览器本地，刷新页面不会清空；清空记录会同时删除当日推荐历史，需要二次确认。</li>
         <li>同一代码每天最多弹一次；首次连接只汇总一次，之后新达标逐只弹窗。9:15–9:20 试撮不触发。</li>
         <li>纯传闻不提醒；催化未核验或板块三关未过只算观察预警，不解除观察。预警不是买入指令，封板后只排队观察。</li>

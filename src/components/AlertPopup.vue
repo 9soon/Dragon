@@ -14,6 +14,12 @@ let timer = null
 const isSummary = computed(() => !!(props.alert && props.alert.summary))
 const isTail = computed(() => !!(props.alert && props.alert.tailSummary))
 const actionable = computed(() => !!(props.alert && props.alert.actionable))
+const isSpill = computed(
+  () => !!(props.alert && (props.alert.spill || props.alert.alertMode === 'auction-spill'))
+)
+const isSpillSummary = computed(
+  () => !!(props.alert && props.alert.spillSummary && !props.alert.tailSummary)
+)
 const isIntraday = computed(
   () => !!(props.alert && (props.alert.intraday || props.alert.alertMode === 'intraday'))
 )
@@ -22,6 +28,7 @@ const duration = computed(() => (isSummary.value ? 24000 : 16000))
 const kickerText = computed(() => {
   if (!props.alert) return ''
   if (isTail.value) return '尾盘超预期 · 明日观察'
+  if (isSpill.value || isSpillSummary.value) return '板块溢出 · 同板块套利观察'
   if (props.alert.reversal) return '竞价反包 · 水下弱转强'
   const mode = isIntraday.value ? '盘中' : '竞价'
   if (isSummary.value) return `${mode}预警 · 本轮汇总`
@@ -54,6 +61,9 @@ const windowLine = computed(() => {
   const a = props.alert
   if (!a) return ''
   if (a.sealed) return '已封板，无法挂单'
+  if (a.spill) {
+    return '同板块核心已一字封死、买不进；跟风票只是资金外溢观察，不是三关推荐。9:30 后跌破竞价价或核心炸板按失效'
+  }
   if (a.reversal) {
     return '昨日大跌后弱转强，缺封板质量；只作观察 / 试错，9:30 后看承接，不保证成交'
   }
@@ -68,6 +78,9 @@ const footNote = computed(() => {
   const a = props.alert
   if (!a || isSummary.value) return ''
   if (a.test) return '弹窗自检：不对应真实股票，不构成买入信号。'
+  if (a.spill) {
+    return '板块溢出是观察层：核心一字买不进，跟风票可能冲高回落；不构成买入指令，不改变三关空仓结论。'
+  }
   if (a.actionable) return '催化已核验且板块三关通过，仍需自行确认信源。'
   if (!a.sectorReady) return '板块三关未过：只观察，不解除观察，不构成买入信号。'
   return '催化尚未核验：只观察，不解除观察，不构成买入信号。'
@@ -94,7 +107,8 @@ function onCatalyst() {
           'is-actionable': !isSummary && actionable,
           'is-watch': !isSummary && !actionable,
           'is-summary': isSummary,
-          'is-tail': isTail
+          'is-tail': isTail,
+          'is-spill': isSpill || isSpillSummary
         }"
         role="status"
         aria-live="polite"
@@ -122,9 +136,13 @@ function onCatalyst() {
           <div class="alert-summary">
             <div class="alert-summary-main">
               <b v-if="isTail">尾盘超预期 {{ alert.names.length }} 只 · 今日均未涨停</b>
+              <b v-else-if="isSpillSummary">本轮板块溢出观察 {{ alert.names.length }} 只 · 均未封</b>
               <b v-else>本轮{{ isIntraday ? '盘中' : '竞价' }}预警 {{ alert.names.length }} 只</b>
               <p v-if="isTail">
                 14:30 后只筛中低位、今日没涨停、收盘走强且板块有涨停核心的票，最多 3 只；只作明日观察，不是隔夜三强，也不是买入指令。
+              </p>
+              <p v-else-if="isSpillSummary">
+                同板块出现 ≥2 只核心一字，严格榜为空；这里只列还能买的同板块强势票。核心买不进，跟风票可能冲高回落，不是三关推荐。
               </p>
               <p v-else>
                 均未{{ isIntraday ? '封板' : '涨停' }}；首次连接只汇总一次，避免一开页就被逐只弹窗淹没，之后新达标的票逐只提醒。
@@ -132,6 +150,9 @@ function onCatalyst() {
             </div>
             <div v-if="isTail" class="alert-summary-count">
               <span class="sum sum--watch">明日观察 {{ alert.pendingCount }}</span>
+            </div>
+            <div v-else-if="isSpillSummary" class="alert-summary-count">
+              <span class="sum sum--watch">观察 {{ alert.pendingCount }}</span>
             </div>
             <div v-else class="alert-summary-count">
               <span class="sum sum--go">可执行 {{ alert.actionableCount }}</span>
@@ -144,6 +165,9 @@ function onCatalyst() {
           <p v-if="isTail" class="alert-foot-note">
             明日竞价高开 +1% ~ +4%，且同板块至少 1 只涨停核心同步高开，才进入观察；高开 &gt;5% 或低开 &lt;-2% 直接放弃。
             尾盘强不等于明天必高开，也不是隔夜条件单。
+          </p>
+          <p v-else-if="isSpillSummary" class="alert-foot-note">
+            板块溢出是观察层：核心一字买不进，跟风票可能冲高回落；不构成买入指令，不改变三关空仓结论。
           </p>
           <p v-else class="alert-foot-note">
             预警只是条件触发，不是买入指令。均未{{ isIntraday ? '封板' : '涨停' }}；催化未核验或板块三关未过继续按观察处理。
@@ -160,7 +184,7 @@ function onCatalyst() {
               <div class="alert-name-row">
                 <b>{{ alert.name }}</b>
                 <span class="mono">{{ alert.code }}</span>
-                <span class="chip" :class="actionable ? 'chip--red' : 'chip--warn'">
+                <span class="chip" :class="alert.spill ? 'chip--blue' : actionable ? 'chip--red' : 'chip--warn'">
                   {{ alert.statusLabel }}
                 </span>
               </div>
@@ -178,7 +202,8 @@ function onCatalyst() {
           </div>
 
           <div class="chip-row alert-chips">
-            <span v-if="alert.catalyst" class="chip" :class="actionable ? 'chip--gold' : 'chip--warn'">
+            <span v-if="alert.spill" class="chip chip--warn">非三关 · 观察层</span>
+            <span v-else-if="alert.catalyst" class="chip" :class="actionable ? 'chip--gold' : 'chip--warn'">
               {{ alert.catalyst.label }}
             </span>
             <span v-if="alert.geneScore != null" class="chip chip--blue">基因 {{ alert.geneScore }}</span>
@@ -215,14 +240,14 @@ function onCatalyst() {
             <template v-if="alert.limitUp != null"> · 涨停价 {{ fmtPrice(alert.limitUp) }}</template>
           </p>
           <p class="alert-rec-time mono">
-            推荐 {{ alert.recommendTime || alert.time }} · 本次触发 {{ alert.time }}
+            {{ alert.spill ? '标记' : '推荐' }} {{ alert.recommendTime || alert.time }} · 本次触发 {{ alert.time }}
           </p>
 
           <p class="alert-foot-note">{{ footNote }}</p>
 
           <div class="alert-actions">
             <button class="btn btn--sm btn--gold" @click="onView">查看盘面</button>
-            <button v-if="alert.sectorKey" class="btn btn--sm" @click="onCatalyst">去核验</button>
+            <button v-if="alert.sectorKey && !alert.spill" class="btn btn--sm" @click="onCatalyst">去核验</button>
             <button class="btn btn--sm btn--ghost" @click="emit('close')">知道了</button>
           </div>
         </template>
@@ -281,6 +306,14 @@ function onCatalyst() {
   background:
     radial-gradient(120% 130% at 100% 0%, rgba(243, 199, 119, 0.16), transparent 58%),
     linear-gradient(155deg, rgba(26, 22, 15, 0.98), rgba(10, 12, 18, 0.98));
+}
+
+/* 板块溢出是观察层：蓝灰边框，与红色可执行 / 金色竞价推荐区分 */
+.alert-pop.is-spill {
+  border-color: rgba(102, 169, 255, 0.46);
+  background:
+    radial-gradient(120% 130% at 100% 0%, rgba(102, 169, 255, 0.15), transparent 58%),
+    linear-gradient(155deg, rgba(16, 21, 31, 0.98), rgba(10, 12, 18, 0.98));
 }
 
 .alert-glow {

@@ -187,6 +187,12 @@ const auctionIsIntraday = computed(() => !!(auction.value && auction.value.intra
 /* 尾盘超预期：14:30–15:00 的中低位未涨停明日观察榜，和隔夜三强分开 */
 const tailBoard = computed(() => (auction.value && auction.value.tail) || null)
 const tailItems = computed(() => (tailBoard.value && tailBoard.value.items) || [])
+
+/* 板块溢出：核心一字封死 → 同板块还能买的强势票；独立观察层，不是三关推荐 */
+const spillMeta = computed(() => (auction.value && auction.value.spillMeta) || null)
+const spillBoard = computed(() => (auction.value && auction.value.spillBoard) || [])
+const spillTriggers = computed(() => (spillMeta.value && spillMeta.value.triggers) || [])
+const spillNear = computed(() => (spillMeta.value && spillMeta.value.nearMiss) || [])
 const tailPlanOpen = ref('')
 const tailChipClass = computed(() => {
   const status = tailBoard.value ? tailBoard.value.status : ''
@@ -416,6 +422,19 @@ async function focusAlertStock(code) {
   }
   const idx = auctionCards.value.findIndex((x) => x.code === code)
   if (idx < 0) {
+    /* 板块溢出观察不在严格候选清单里，单独定位 */
+    const spillHit = spillBoard.value.some((x) => x.code === code)
+    if (spillHit) {
+      await nextTick()
+      const spillEl = document.querySelector(`[data-spill-code="${code}"]`)
+      if (spillEl) {
+        spillEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        spillEl.classList.add('is-alert-flash')
+        setTimeout(() => spillEl.classList.remove('is-alert-flash'), 2800)
+      }
+      ui.alertFocus = ''
+      return
+    }
     toast('预警票不在当前候选清单，可能已转入观察或剔除')
     ui.alertFocus = ''
     return
@@ -767,6 +786,135 @@ onBeforeUnmount(() => {
         </div>
 
         <AlertRecommendations v-if="auction.active || recommendationTotal" :live="recommendationLive" />
+
+        <section
+          v-if="spillMeta && (spillMeta.ready || spillBoard.length || spillTriggers.length)"
+          class="spill-section"
+        >
+          <header class="section-head spill-head">
+            <span class="section-title">板块溢出 · 同板块套利观察</span>
+            <span class="chip chip--blue">非三关</span>
+            <span class="section-count">
+              {{ spillBoard.length ? `${spillBoard.length} 只观察 · 不占严格榜` : '观察层 · 不占严格榜' }}
+            </span>
+          </header>
+
+          <p class="spill-note">{{ spillMeta.note }}</p>
+
+          <div v-if="spillTriggers.length" class="spill-triggers">
+            <div v-for="t in spillTriggers" :key="t.sectorKey || t.sector" class="spill-trigger">
+              <div class="spill-trigger-top">
+                <b>{{ t.sector }}</b>
+                <span class="chip chip--gold">{{ t.coreCount }} 只核心贴板</span>
+                <span class="chip" :class="t.sectorReady ? 'chip--dim' : 'chip--warn'">
+                  {{ t.sectorReady ? '板块三关' : `板块涨停 ${t.sectorTodayCount == null ? '--' : t.sectorTodayCount} 家` }}
+                </span>
+              </div>
+              <p v-if="t.cores && t.cores.length" class="spill-cores">
+                <template v-for="(core, ci) in t.cores" :key="core.code">
+                  <span v-if="ci" class="spill-core-sep">、</span>
+                  <b>{{ core.name }}</b>
+                  <span class="mono">{{ fmtPct(core.pct, { digits: 1 }) }}</span>
+                  <span v-if="core.sealFund != null" class="mono spill-seal">
+                    封 {{ fmtMoney(core.sealFund, { sign: false }) }}
+                  </span>
+                </template>
+              </p>
+              <p class="spill-core-hint">核心一字封死买不进，才看同板块还能买的票；不是让人去排一字板。</p>
+            </div>
+          </div>
+
+          <div v-if="spillBoard.length" class="spill-list">
+            <article
+              v-for="(s, idx) in spillBoard"
+              :key="s.code"
+              class="ac-card spill-card"
+              :data-spill-code="s.code"
+            >
+              <div class="ac-top">
+                <span class="ac-rank spill-rank">溢{{ idx + 1 }}</span>
+                <div class="ac-id">
+                  <div class="ac-name">
+                    <b>{{ s.name }}</b>
+                    <span class="mono">{{ s.code }}</span>
+                  </div>
+                  <div class="ac-sub">
+                    <span>{{ s.sector }}</span>
+                    <i v-if="s.sectorHeat != null">· 热度 {{ s.sectorHeat }}</i>
+                    <i v-if="s.lbc">· 昨 {{ s.lbc }} 板</i>
+                  </div>
+                </div>
+                <div class="ac-ring">
+                  <ScoreRing :value="s.score" :size="52" :stroke="4" />
+                  <small>溢出分</small>
+                </div>
+              </div>
+
+              <div class="chip-row">
+                <span class="chip chip--blue">观察层 · 非三关</span>
+                <span class="chip chip--gold">同板块 {{ s.spillCoreCount }} 只核心一字</span>
+                <span v-for="tag in s.tags" :key="tag" class="tag">{{ tag }}</span>
+              </div>
+
+              <div class="metric-grid metric-grid--tail">
+                <div class="metric">
+                  <small>竞价涨幅</small>
+                  <b :class="pctTone(s.pct)">{{ fmtPct(s.pct) }}</b>
+                  <span>距涨停 {{ fmtPct(s.gapToLimit, { digits: 1, sign: false }) }}</span>
+                </div>
+                <div class="metric">
+                  <small>竞价额</small>
+                  <b class="mono">{{ fmtMoney(s.amount, { sign: false }) }}</b>
+                  <span>
+                    {{ s.amountRatio == null ? '缺昨日成交占比' : `占昨额 ${fmtNum(s.amountRatio, 1)}%` }}
+                  </span>
+                </div>
+                <div class="metric">
+                  <small>换手 / 量比</small>
+                  <b class="mono">{{ s.turnover == null ? '--' : `${fmtNum(s.turnover, 1)}%` }}</b>
+                  <span>{{ s.volRatio == null ? '量比缺失' : `量比 ${fmtNum(s.volRatio, 2)}` }}</span>
+                </div>
+                <div class="metric">
+                  <small>核心</small>
+                  <b>{{ s.spillCoreCount }} 只</b>
+                  <span>{{ s.spillCoreNames }}</span>
+                </div>
+              </div>
+
+              <div class="ac-lines">
+                <p v-for="line in (s.reasons || []).slice(0, 3)" :key="line"><span>·</span>{{ line }}</p>
+              </div>
+              <div v-if="s.risks && s.risks.length" class="ac-risks">
+                <p v-for="line in s.risks.slice(0, 3)" :key="line">! {{ line }}</p>
+              </div>
+
+              <div class="ac-foot">
+                <span class="tail-time mono">
+                  <template v-if="s.recommendTime">标记 {{ s.recommendTime }} · </template>
+                  只看承接，不追高
+                </span>
+              </div>
+            </article>
+          </div>
+
+          <div v-else class="spill-empty">
+            <div v-if="spillNear.length" class="spill-near">
+              <div v-for="n in spillNear" :key="n.code" class="spill-near-row">
+                <b>{{ n.name }}</b>
+                <span v-if="n.pct != null" class="mono">{{ fmtPct(n.pct) }}</span>
+                <span v-if="n.amount != null" class="mono">{{ fmtMoney(n.amount, { sign: false }) }}</span>
+                <em>{{ n.reason }}</em>
+              </div>
+            </div>
+            <p v-if="!spillTriggers.length" class="spill-note">
+              没有同板块 ≥2 只核心封在涨停价，就不生成溢出观察；不硬凑。
+            </p>
+          </div>
+
+          <p class="spill-caveat">
+            这是观察层，不是三关推荐，也不进入严格榜、条件单草稿和成功率台账；核心一字买不进时的资金外溢只是预期。9:30 后跌破竞价价、或板块核心炸板，按失效处理。
+          </p>
+        </section>
 
         <section v-if="tailBoard" class="tail-section" :class="`tail-section--${tailBoard.status}`">
           <header class="section-head tail-head">
@@ -2243,6 +2391,158 @@ onBeforeUnmount(() => {
 .tail-note {
   margin: 7px 0 0;
   font-size: 10.5px;
+  line-height: 1.6;
+  color: var(--dim);
+}
+
+/* ---------- sector spill (watch-only) ---------- */
+
+.spill-section {
+  margin-top: 12px;
+  padding: 11px 12px 12px;
+  border-radius: 16px;
+  border: 1px solid rgba(96, 165, 250, 0.24);
+  background:
+    radial-gradient(110% 120% at 100% 0%, rgba(96, 165, 250, 0.08), transparent 60%),
+    rgba(255, 255, 255, 0.02);
+}
+
+.spill-head {
+  flex-wrap: wrap;
+  row-gap: 3px;
+}
+
+.spill-head .section-title {
+  white-space: nowrap;
+  color: #8fb8f8;
+}
+
+.spill-head .section-count {
+  margin-left: auto;
+}
+
+.spill-note {
+  margin: 6px 0 0;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.spill-triggers {
+  display: grid;
+  gap: 7px;
+  margin-top: 8px;
+}
+
+.spill-trigger {
+  padding: 8px 9px;
+  border-radius: 10px;
+  border: 1px dashed rgba(96, 165, 250, 0.26);
+  background: rgba(96, 165, 250, 0.045);
+}
+
+.spill-trigger-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-soft);
+}
+
+.spill-trigger-top b {
+  font-size: 12px;
+  color: #a9c9fb;
+}
+
+.spill-cores {
+  margin: 5px 0 0;
+  font-size: 10.5px;
+  line-height: 1.65;
+  color: var(--dim);
+}
+
+.spill-cores b {
+  color: var(--text-soft);
+}
+
+.spill-core-sep {
+  color: rgba(255, 255, 255, 0.2);
+}
+
+.spill-seal {
+  margin-left: 3px;
+  color: var(--gold);
+}
+
+.spill-core-hint {
+  margin: 4px 0 0;
+  font-size: 10px;
+  line-height: 1.55;
+  color: var(--dim);
+}
+
+.spill-list {
+  display: grid;
+  gap: 9px;
+  margin-top: 9px;
+}
+
+.spill-card {
+  border-color: rgba(96, 165, 250, 0.24);
+  background: linear-gradient(158deg, rgba(17, 24, 38, 0.95), rgba(9, 13, 20, 0.95));
+}
+
+.spill-rank {
+  width: auto;
+  min-width: 26px;
+  padding: 0 4px;
+  border-color: rgba(96, 165, 250, 0.32);
+  background: rgba(96, 165, 250, 0.09);
+  color: #8fb8f8;
+  font-size: 10px;
+}
+
+.spill-empty {
+  margin-top: 8px;
+}
+
+.spill-near {
+  border-top: 1px dashed rgba(255, 255, 255, 0.07);
+}
+
+.spill-near-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 6px 0;
+  border-top: 1px dashed rgba(255, 255, 255, 0.05);
+  font-size: 10.5px;
+  color: var(--dim);
+}
+
+.spill-near-row:first-child {
+  border-top: 0;
+}
+
+.spill-near-row b {
+  font-size: 11.5px;
+  color: var(--text-soft);
+}
+
+.spill-near-row em {
+  margin-left: auto;
+  font-style: normal;
+  color: var(--warn);
+  text-align: right;
+}
+
+.spill-caveat {
+  margin: 8px 0 0;
+  padding-top: 7px;
+  border-top: 1px solid rgba(96, 165, 250, 0.14);
+  font-size: 10px;
   line-height: 1.6;
   color: var(--dim);
 }

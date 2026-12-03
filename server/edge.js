@@ -10,7 +10,8 @@ const {
   batchQuotes,
   scanMarketLeaders,
   scanTailSurprises,
-  tencentKline
+  tencentKline,
+  getConstituents
 } = require('./eastmoney')
 const { sealMinutesFromOpen, sealTimeLabel } = require('./scoring')
 const {
@@ -2803,6 +2804,8 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
       alertBoard: [],
       alertBoardReady: false,
       reversalBoard: [],
+      spillBoard: [],
+      spillMeta: spillEmptyMeta(stage.key, '非交易时段不计算板块溢出；只在 9:25–9:30 竞价定稿后生成。'),
       reversalWatch: reversalPeek
         ? {
             sourceDate: reversalPeek.sourceDate,
@@ -3455,6 +3458,19 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
   /* 预警榜不看综合分前五：只看“未封板、还能买”的合格票，按预警分从强到弱 */
   const alertBoard = buildAlertBoard(primaryStrong, { stage, tradeDate, now })
   const reversalBoard = buildReversalBoard(primaryStrong, { stage, tradeDate, now, alertBoard })
+  /* 板块溢出观察：核心一字封死、严格榜又买不进时，给同板块还能买的强势票一个独立观察层。
+   * 必须在 alert/reversal 之后算，先扣掉已进严格榜的票，避免同一只票两种身份。 */
+  const spillTaken = new Set(
+    [...alertBoard, ...reversalBoard].map((x) => x && x.code).filter(Boolean)
+  )
+  const spill = await buildSpillBoard(primaryStrong, {
+    stage,
+    sectorByKey,
+    prevByCode,
+    tradeDate,
+    now,
+    taken: spillTaken
+  })
   /* 实际弹出的竞价反包预警落台账，按昨日大跌那天归档，次日用真实日线核对 */
   if (reversal && reversalBoard.length) {
     try {
@@ -3476,6 +3492,8 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
       alertFunnel,
       alertBoard,
       reversalBoard,
+      spillBoard: spill.board,
+      spillMeta: spill.meta,
       stage,
       tradeDate,
       boardReady: alertBoardReady
@@ -3542,6 +3560,8 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     candidates: top,
     alertBoard,
     reversalBoard,
+    spillBoard: spill.board,
+    spillMeta: spill.meta,
     reversalWatch: reversal
       ? {
           sourceDate: reversal.sourceDate,
@@ -3592,6 +3612,22 @@ const REVERSAL_MIN_AMOUNT_RATIO = 2
 const REVERSAL_MIN_SAMPLES = 3
 const REVERSAL_MIN_SPAN_MIN = 2
 
+/* 板块溢出观察：核心一字封死、买不进时，看同板块还没封、仍可买的强势票。
+ * 只在 9:25–9:30 定稿后算：9:20 前是试撮，锁单段撮合价仍可能下移，不能提前猜。
+ * 它只回答“资金会不会外溢到同板块”，不构成三关推荐，也不进入严格胜率。 */
+const SPILL_STAGE_KEYS = ['final']
+const SPILL_TRIGGER_CORES = 2
+const SPILL_CORE_MIN_PCT = 9.5
+const SPILL_CORE_MIN_AMOUNT = 5e6
+const SPILL_MIN_PCT = 2.5
+const SPILL_MAX_PCT = 7
+const SPILL_MIN_GAP = 1.5
+const SPILL_MIN_AMOUNT = 8e6
+const SPILL_BOARD_SIZE = 3
+const SPILL_SCORE_THRESHOLD = 58
+const SPILL_MAX_SECTORS = 2
+const SPILL_CONSTITUENT_LIMIT = 40
+
 /* 竞价高置信：比预警门槛更严的规则层，只用于盘前 9:20–9:30。
  * 这不是回测胜率，竞价也没有权威历史可回测；它只减少“看起来强但买不到 / 孤军 / 高开追高”的样本。 */
 const ALERT_HIGH_SCORE = 78
@@ -3633,6 +3669,8 @@ function persistAlertDiagnostics({
   alertFunnel,
   alertBoard,
   reversalBoard,
+  spillBoard,
+  spillMeta,
   stage,
   tradeDate,
   boardReady
@@ -3666,7 +3704,18 @@ function persistAlertDiagnostics({
             alertScore: x.alertScore,
             pathLabel: x.pathLabel,
             recommendTime: x.recommendTime
-          }))
+          })),
+          spill: {
+            meta: spillMeta || null,
+            board: (spillBoard || []).map((x) => ({
+              code: x.code,
+              name: x.name,
+              pct: x.pct,
+              alertScore: x.alertScore,
+              sector: x.sector,
+              recommendTime: x.recommendTime
+            }))
+          }
         },
         null,
         2
@@ -4591,9 +4640,421 @@ function buildAlertBoard(items, { stage, tradeDate, now }) {
     })
 }
 
+/* ------------------------------------------------------------------ *
+ * 板块溢出观察：同板块核心一字封死 → 看还能买的同板块强势票
+ * ------------------------------------------------------------------ */
+
+function spillCoreKey(x) {
+  return (x && (x.sectorKey || x.sector)) || '未分类'
+}
+
+/* 只认主板 10cm、竞价撮合贴在涨停价、且竞价额 ≥500 万的核心 */
+function isSpillCore(x) {
+  if (!x || !x.code) return false
+  if (!/^(00|60)/.test(x.code)) return false
+  if (is20cmCode(x.code) || isBseCode(x.code)) return false
+  if (/ST|退/i.test(x.name || '')) return false
+  if (x.pct == null || x.pct < SPILL_CORE_MIN_PCT) return false
+  if (x.gapToLimit == null || x.gapToLimit > 0.3) return false
+  if (x.amount == null || x.amount < SPILL_CORE_MIN_AMOUNT) return false
+  return true
+}
+
+function spillPeerOfQuote(q, sector, prevByCode) {
+  if (!q || !q.code) return null
+  const prev = prevByCode.get(q.code) || null
+  const limitUp =
+    q.prevClose != null && q.prevClose > 0
+      ? round(q.prevClose * (1 + limitRatioFor(q.code)), 2)
+      : null
+  return {
+    code: q.code,
+    secid: q.secid || `${/^6/.test(q.code) ? 1 : 0}.${q.code}`,
+    name: q.name || q.code,
+    sector: sector ? sector.name : '未分类',
+    sectorKey: sector ? sector.key : null,
+    sectorHeat: sector ? sector.heat : null,
+    sectorTodayCount: sector ? sector.todayCount : null,
+    sectorReady: !!(sector && sector.dataReady),
+    lbc: prev ? Math.max(1, num(prev.lbc, 1)) : 0,
+    fromPool: !!prev,
+    price: q.price,
+    pct: q.pct == null ? null : round(q.pct, 2),
+    limitUp,
+    /* 与全站一致：gapToLimit 是“还差几个百分点”，不是价差 */
+    gapToLimit:
+      q.pct != null
+        ? round(limitRatioFor(q.code) * 100 - q.pct, 2)
+        : limitUp != null && q.price != null && q.price > 0
+          ? round(((limitUp - q.price) / q.price) * 100, 2)
+          : null,
+    amount: q.amount,
+    amountRatio:
+      prev && num(prev.amount, 0) > 0 && q.amount != null
+        ? round((q.amount / num(prev.amount, 0)) * 100, 2)
+        : null,
+    turnover: q.turnover,
+    floatCap: q.floatCap,
+    volRatio: q.volRatio
+  }
+}
+
+/* 同板块跟风票必须“还没封、还买得到”；已封 / 贴板 / 涨太高都不算套利 */
+function spillPeerReject(x, coreCodes) {
+  if (!x || !x.code) return '无代码'
+  if (coreCodes.has(x.code)) return '已是板块核心'
+  if (!/^(00|60)/.test(x.code)) return '非主板'
+  if (is20cmCode(x.code) || isBseCode(x.code)) return '20cm / 北交所'
+  if (/ST|退/i.test(x.name || '')) return 'ST / 退市风险'
+  if (x.pct == null) return '涨幅缺失'
+  if (x.pct < SPILL_MIN_PCT) {
+    return `涨幅 ${round(x.pct, 2)}% 低于 ${SPILL_MIN_PCT}%`
+  }
+  if (x.pct > SPILL_MAX_PCT) {
+    return `涨幅 ${round(x.pct, 2)}% 高于 ${SPILL_MAX_PCT}%（追高 / 已封）`
+  }
+  if (x.gapToLimit == null) return '距涨停未知'
+  if (x.gapToLimit < SPILL_MIN_GAP) {
+    return `距涨停 ${round(x.gapToLimit, 1)} 点，买不进 / 追高`
+  }
+  if (x.amount == null || x.amount < SPILL_MIN_AMOUNT) return '竞价额 <800 万'
+  return null
+}
+
+/* 溢出分：核心强度 35% + 跟风涨幅 25% + 竞价额 20% + 板块 10% + 干净度 10% */
+function spillScoreOf(peer, cores, sector) {
+  const maxCoreAmount = Math.max(...(cores || []).map((x) => num(x.amount, 0)), 0)
+  const corePart = clamp(
+    (cores || []).length * 26 + Math.min(18, (maxCoreAmount / 1e8) * 12),
+    0,
+    100
+  )
+  const pctPart = clamp(100 - Math.abs(num(peer.pct, 4.5) - 4.5) * 18, 0, 100)
+  const amt = num(peer.amount, 0)
+  const amountPart = amt >= 5e7 ? 100 : amt >= 2e7 ? 80 : amt >= 1e7 ? 60 : 40
+  const heat = num(sector && sector.heat, 50)
+  const sectorPart = clamp(heat * 0.7 + (sector && sector.dataReady ? 30 : 0), 0, 100)
+  const turnover = num(peer.turnover, 0)
+  const cleanPart = clamp(
+    100 - (turnover > 15 ? 25 : 0) - (peer.fromPool && num(peer.lbc, 0) >= 3 ? 20 : 0),
+    0,
+    100
+  )
+  return Math.round(
+    clamp(
+      corePart * 0.35 +
+        pctPart * 0.25 +
+        amountPart * 0.2 +
+        sectorPart * 0.1 +
+        cleanPart * 0.1,
+      0,
+      100
+    )
+  )
+}
+
+function spillEmptyMeta(stageKey, note) {
+  return {
+    ready: SPILL_STAGE_KEYS.includes(stageKey),
+    stageKey: stageKey || 'off',
+    threshold: SPILL_SCORE_THRESHOLD,
+    triggerCount: 0,
+    triggers: [],
+    universe: 0,
+    board: 0,
+    nearMiss: [],
+    note
+  }
+}
+
+async function buildSpillBoard(
+  items,
+  {
+    stage,
+    sectorByKey,
+    prevByCode,
+    tradeDate,
+    now,
+    taken,
+    constituentsOf
+  } = {}
+) {
+  const stageKey = (stage && stage.key) || 'off'
+  if (!SPILL_STAGE_KEYS.includes(stageKey)) {
+    return {
+      board: [],
+      meta: spillEmptyMeta(
+        stageKey,
+        '只在 9:25–9:30 竞价定稿后计算：试撮可撤单、锁单段撮合价仍可能下移，不提前猜溢出。'
+      )
+    }
+  }
+  const list = Array.isArray(items) ? items : []
+  const sectorMap = sectorByKey || new Map()
+  const prevMap = prevByCode || new Map()
+  const stamp = now || beijingNow()
+  const stampIso = new Date().toISOString()
+  const stampTime = hhmm(stamp)
+  const takenCodes = taken || new Set()
+
+  /* 1）先找“同板块 ≥2 只核心封在涨停价”的板块 */
+  const groups = new Map()
+  for (const x of list) {
+    if (!isSpillCore(x)) continue
+    const key = spillCoreKey(x)
+    if (!groups.has(key)) {
+      groups.set(key, {
+        key,
+        sector: sectorMap.get(key) || null,
+        cores: []
+      })
+    }
+    groups.get(key).cores.push(x)
+  }
+  const triggers = Array.from(groups.values())
+    .filter((g) => g.cores.length >= SPILL_TRIGGER_CORES)
+    .sort(
+      (a, b) =>
+        b.cores.length - a.cores.length ||
+        num(b.sector && b.sector.heat, 0) - num(a.sector && a.sector.heat, 0) ||
+        Math.max(...b.cores.map((x) => num(x.amount, 0))) -
+          Math.max(...a.cores.map((x) => num(x.amount, 0)))
+    )
+    .slice(0, SPILL_MAX_SECTORS)
+
+  if (!triggers.length) {
+    return {
+      board: [],
+      meta: spillEmptyMeta(
+        stageKey,
+        '没有同板块 ≥2 只核心封在涨停价（且竞价额 ≥500 万），不生成溢出观察；不为凑数放宽。'
+      )
+    }
+  }
+
+  const fetchConstituents = constituentsOf || getConstituents
+  const candidates = []
+  const near = []
+  const triggerRows = []
+  const seenPeers = new Set()
+
+  for (const group of triggers) {
+    const coreCodes = new Set(group.cores.map((x) => x.code))
+    const coreRows = group.cores
+      .slice()
+      .sort((a, b) => num(b.amount, 0) - num(a.amount, 0))
+      .slice(0, 4)
+      .map((x) => ({
+        code: x.code,
+        name: x.name,
+        pct: x.pct,
+        amount: x.amount == null ? null : x.amount,
+        sealFund: x.sealFund == null ? null : x.sealFund,
+        firstSealLabel: x.firstSealLabel || '--:--'
+      }))
+    triggerRows.push({
+      sector: group.sector ? group.sector.name : group.key,
+      sectorKey: group.key,
+      boardCode: group.sector && group.sector.board ? group.sector.board.code : null,
+      sectorHeat: group.sector ? group.sector.heat : null,
+      sectorTodayCount: group.sector ? group.sector.todayCount : null,
+      sectorReady: !!(group.sector && group.sector.dataReady),
+      coreCount: group.cores.length,
+      cores: coreRows
+    })
+    const triggerRow = triggerRows[triggerRows.length - 1]
+
+    const peers = []
+    const seenLocal = new Set()
+    if (group.sector && group.sector.board && group.sector.board.code) {
+      try {
+        const quotes = await fetchConstituents(
+          group.sector.board.code,
+          SPILL_CONSTITUENT_LIMIT
+        )
+        for (const q of quotes || []) {
+          if (!q || !q.code || seenLocal.has(q.code)) continue
+          seenLocal.add(q.code)
+          const peer = spillPeerOfQuote(q, group.sector, prevMap)
+          if (peer) peers.push(peer)
+        }
+      } catch (err) {
+        /* 成分拉取失败时仍用全市场扫描里的同板块票兜底，不阻断榜单 */
+      }
+    }
+    /* 全市场扫描已覆盖同板块涨幅居前的票；成分接口失败也不会完全空着 */
+    for (const x of list) {
+      if (!x || !x.code || spillCoreKey(x) !== group.key) continue
+      if (seenLocal.has(x.code)) continue
+      seenLocal.add(x.code)
+      peers.push({
+        ...x,
+        sector: group.sector ? group.sector.name : x.sector,
+        sectorKey: group.key,
+        sectorReady: !!(group.sector && group.sector.dataReady)
+      })
+    }
+
+    for (const peer of peers) {
+      if (!peer || !peer.code) continue
+      if (seenPeers.has(peer.code)) continue
+      seenPeers.add(peer.code)
+      if (takenCodes.has(peer.code)) continue
+      const reason = spillPeerReject(peer, coreCodes)
+      if (reason) {
+        /* 核心 / 非主板 / 20cm / ST 不是“差一点”的观察对象，不塞进落选名单 */
+        if (
+          ![
+            '已是板块核心',
+            '非主板',
+            '20cm / 北交所',
+            'ST / 退市风险',
+            '无代码',
+            '涨幅缺失'
+          ].includes(reason)
+        ) {
+          near.push({
+            code: peer.code,
+            name: peer.name,
+            pct: peer.pct,
+            amount: peer.amount == null ? null : peer.amount,
+            reason
+          })
+        }
+        continue
+      }
+      const spillScore = spillScoreOf(peer, group.cores, group.sector)
+      if (spillScore < SPILL_SCORE_THRESHOLD) {
+        near.push({
+          code: peer.code,
+          name: peer.name,
+          pct: peer.pct,
+          amount: peer.amount == null ? null : peer.amount,
+          reason: `溢出分 ${spillScore} < ${SPILL_SCORE_THRESHOLD}`
+        })
+        continue
+      }
+      candidates.push({
+        code: peer.code,
+        secid: peer.secid || `${/^6/.test(peer.code) ? 1 : 0}.${peer.code}`,
+        name: peer.name,
+        sector: triggerRow.sector,
+        sectorKey: group.key,
+        sectorHeat: group.sector ? group.sector.heat : null,
+        sectorTodayCount: group.sector ? group.sector.todayCount : null,
+        sectorReady: !!(group.sector && group.sector.dataReady),
+        lbc: peer.lbc || 0,
+        fromPool: !!peer.fromPool,
+        price: peer.price,
+        pct: peer.pct,
+        limitUp: peer.limitUp,
+        gapToLimit: peer.gapToLimit,
+        sealed: false,
+        buyable: true,
+        sealRatio: 0,
+        sealFund: null,
+        firstSealLabel: '--:--',
+        firstSeal: 0,
+        blowCount: 0,
+        floatCap: peer.floatCap,
+        nuclearScore: 0,
+        nuclearLevel: 'low',
+        nuclearShort: '',
+        turnover: peer.turnover,
+        amount: peer.amount,
+        amountRatio: peer.amountRatio,
+        volRatio: peer.volRatio,
+        score: spillScore,
+        alertScore: spillScore,
+        confidence: 'watch',
+        geneScore: null,
+        nodeLabel: '',
+        nodeTone: 'watch',
+        status: 'watch',
+        statusLabel: '板块溢出 · 同板块套利观察',
+        stageKey,
+        alertMode: 'auction-spill',
+        lane: 'spill',
+        watchOnly: true,
+        spillCoreCount: group.cores.length,
+        spillCoreNames: coreRows.map((x) => x.name).join('、'),
+        tags: Array.from(
+          new Set([
+            '核心一字',
+            '同板块套利',
+            '观察层',
+            ...(peer.fromPool ? ['昨日涨停池'] : ['非涨停池'])
+          ])
+        ).slice(0, 4),
+        reasons: [
+          `「${triggerRow.sector}」已有 ${group.cores.length} 只核心封在涨停价：${coreRows
+            .map((x) => x.name)
+            .join('、')}`,
+          `同板块 ${peer.name} 竞价 ${peer.pct > 0 ? '+' : ''}${round(peer.pct, 2)}%，距涨停 ${round(
+            Math.max(0, peer.gapToLimit),
+            1
+          )} 点，竞价额 ${amountText(peer.amount)}`,
+          peer.amountRatio != null
+            ? `竞价额占昨日成交 ${round(peer.amountRatio, 1)}%`
+            : '非昨日涨停池，缺昨日成交占比，只能按竞价额与涨幅观察'
+        ],
+        risks: Array.from(
+          new Set([
+            '核心一字买不进，跟风票是资金外溢预期；不是三关推荐，可能冲高回落',
+            '竞价强不等于开盘强，9:30 后跌破竞价价或板块核心炸板按失效',
+            ...(peer.amount < 2e7 ? ['竞价额 <2000 万，流动性偏弱'] : []),
+            ...(num(peer.turnover, 0) > 15 ? ['换手偏高，防开板兑现'] : []),
+            ...(peer.fromPool && num(peer.lbc, 0) >= 3 ? ['昨日已 3 板以上，高位分歧风险'] : [])
+          ])
+        ).slice(0, 3)
+      })
+    }
+  }
+
+  const board = candidates
+    .sort(
+      (a, b) =>
+        b.alertScore - a.alertScore ||
+        num(b.amount, 0) - num(a.amount, 0)
+    )
+    .slice(0, SPILL_BOARD_SIZE)
+    .map((x) => {
+      const seen = alertFirstSeenOf(tradeDate, x.code, stamp)
+      return {
+        ...x,
+        recommendAt: seen.at,
+        recommendTime: seen.time,
+        lastSeenAt: stampIso,
+        lastSeenTime: stampTime
+      }
+    })
+
+  return {
+    board,
+    meta: {
+      ready: true,
+      stageKey,
+      threshold: SPILL_SCORE_THRESHOLD,
+      triggerCount: triggerRows.length,
+      triggers: triggerRows,
+      universe: seenPeers.size,
+      board: board.length,
+      nearMiss: near
+        .sort(
+          (a, b) =>
+            num(b.amount, 0) - num(a.amount, 0) ||
+            num(b.pct, 0) - num(a.pct, 0)
+        )
+        .slice(0, 3),
+      note: board.length
+        ? '核心一字封死，才看同板块还能买的强势票；候选必须未封、+2.5%~+7%、距涨停 ≥1.5 点、竞价额 ≥800 万。这是观察层，不是三关推荐，也不改变空仓结论。'
+        : '有核心一字，但同板块没有同时满足“未封、+2.5%~+7%、距涨停 ≥1.5 点、竞价额 ≥800 万”的票；不硬凑。'
+    }
+  }
+}
+
 /* 空榜也要说清原因：统计每个候选卡在哪一关，并给出最接近的 3 只 */
-function alertRejectGroup(reason) {
-  if (!reason) return ''
+function alertRejectGroup(reason) {  if (!reason) return ''
   if (reason.startsWith('涨幅') && reason.includes('低于')) return '涨幅低于 2%'
   if (reason.startsWith('涨幅') && reason.includes('高于')) return '涨幅高于 8%'
   if (reason.startsWith('距涨停')) return '距涨停太近 / 买不进'
@@ -4728,11 +5189,19 @@ function buildAuctionAlerts(payload) {
     active && !p.intraday && ['locked', 'final'].includes(stage.key)
       ? (p.reversalBoard || []).filter((x) => x && x.code)
       : []
-  /* 反包票更稀缺、窗口更短：同一轮优先弹反包，其次才是主预警 */
+  const spillBoard =
+    active && stage.key === 'final'
+      ? (p.spillBoard || []).filter((x) => x && x.code)
+      : []
+  const spillMeta = p.spillMeta || null
+  /* 严格榜优先：反包 > 主预警 > 板块溢出观察。
+   * 溢出只在前两者都没有时才弹，避免跟风票盖过三关推荐的注意力。 */
   const popupSource = windowOpen
     ? reversalBoard.length
       ? reversalBoard
-      : normalBoard
+      : normalBoard.length
+        ? normalBoard
+        : spillBoard
     : []
   const items = popupSource.slice(0, ALERT_MAX_ITEMS)
   const board = [...reversalBoard, ...normalBoard]
@@ -4767,6 +5236,14 @@ function buildAuctionAlerts(payload) {
       '反包票不在昨日涨停池，缺少封板质量，按观察 / 试错处理，不进隔夜三强，也不是买入指令。'
     )
   }
+  if (stage.key === 'final') {
+    notes.push(
+      `板块溢出观察：同板块 ≥${SPILL_TRIGGER_CORES} 只核心封在涨停价（竞价额 ≥500 万）才触发；只找同板块未封、+${SPILL_MIN_PCT}%~+${SPILL_MAX_PCT}%、距涨停 ≥${SPILL_MIN_GAP} 点、竞价额 ≥800 万、溢出分 ≥${SPILL_SCORE_THRESHOLD} 的票，最多 ${SPILL_BOARD_SIZE} 只。`
+    )
+    notes.push(
+      '溢出观察是“核心一字买不进，看资金会不会外溢”的独立观察层：不是三关推荐，不占严格榜名额，也不改变空仓结论；只有严格榜为空时才弹。'
+    )
+  }
   notes.push(
     `推荐榜最多 ${ALERT_BOARD_SIZE} 只，高置信优先，同层按预警分从强到弱；每轮最多弹 ${ALERT_MAX_ITEMS} 只，避免刷屏。`
   )
@@ -4794,6 +5271,10 @@ function buildAuctionAlerts(payload) {
     scoreMode: stage.key === 'intraday' ? 'intraday' : 'auction',
     reversalThreshold: REVERSAL_SCORE_THRESHOLD,
     reversalCount: reversalBoard.length,
+    spillThreshold: SPILL_SCORE_THRESHOLD,
+    spillCount: spillBoard.length,
+    spillBoard,
+    spillMeta,
     window: { ...win, open: windowOpen },
     boardReady,
     count: items.length,
@@ -5178,6 +5659,7 @@ module.exports = {
   buildAuctionAlerts,
   buildAlertBoard,
   buildReversalBoard,
+  buildSpillBoard,
   buildTailBoard,
   tailBoardFromSnapshot,
   readTailSnapshot,
