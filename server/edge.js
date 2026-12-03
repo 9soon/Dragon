@@ -2770,6 +2770,11 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
   )
   const sectorList = (dashboard.sectors && dashboard.sectors.all) || []
   const todayStamp = dateStamp(now)
+  /* 9:25 之后东财涨停池已会写入今天的竞价一字板：此时 latest 是今天，不是昨天 */
+  const latestIsToday = !!(latest && latest.date === todayStamp)
+  const prevContext = dashboard.prevContext || null
+  const prevPool = (prevContext && prevContext.zt) || []
+  const prevByCode = new Map(prevPool.map((s) => [s.code, s]))
   /* 收盘后顺带预建明天的反包观察池；不阻塞当前看板 */
   ensureReversalWatch(todayStamp, now)
   const reversalPeek = peekReversalWatch()
@@ -2824,14 +2829,13 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     }
   }
 
-  /* 弱转强上下文：盘中比较今日与昨日；竞价阶段最新池本身就是昨日涨停 */
+  /* 弱转强上下文：盘中比较今日与昨日；竞价阶段若涨停池已是今天，也必须回到 prevContext 取昨日 */
   let weakCtx
-  if (stage.intraday) {
-    const prev = dashboard.prevContext
+  if (stage.intraday || latestIsToday) {
     weakCtx = buildWeakContext({
-      prevPool: (prev && prev.zt) || [],
-      prevBlow: (prev && prev.blow) || [],
-      prevDown: (prev && prev.down) || []
+      prevPool,
+      prevBlow: (prevContext && prevContext.blow) || [],
+      prevDown: (prevContext && prevContext.down) || []
     })
   } else if (latest) {
     const [zbRes, dtRes] = await Promise.allSettled([
@@ -2876,7 +2880,11 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
       price: stock.price,
       turnover: stock.turnover,
       amount: stock.amount,
-      prevAmount: stage.intraday ? null : stock.amount,
+      prevAmount: stage.intraday
+        ? null
+        : latestIsToday
+          ? (prevByCode.get(stock.code) || {}).amount ?? null
+          : stock.amount,
       floatCap: stock.floatCap,
       sealRatio: round(sealRatio, 2),
       sealFund: stock.sealFund,
@@ -3120,7 +3128,7 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
   }
 
   /* 9:15–9:30 路径留痕：试撮 / 锁定 / 定稿每轮记一次，盘中不记 */
-  recordAuctionPath(tradeDate, live, stage)
+  recordAuctionPath(todayStamp, live, stage)
 
   const sectorLiveStrong = new Map()
   for (const c of live) {
@@ -3137,7 +3145,7 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     if (is20cmCode(c.code) || isBseCode(c.code)) continue
     if (c.pct == null) continue
     const pct = c.pct
-    const pathInfo = stage.intraday ? null : getAuctionPath(tradeDate, c.code)
+    const pathInfo = stage.intraday ? null : getAuctionPath(todayStamp, c.code)
     const pathLabel = pathInfo ? auctionPathLabel(pathInfo) : ''
     const limitPct = limitRatioFor(c.code) * 100
     const gapToLimit = round(limitPct - pct, 2)
@@ -3152,7 +3160,9 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     const weak = weakForCode(
       c.code,
       weakCtx,
-      stage.intraday ? { code: c.code, lbc: c.lbc } : { code: c.code, lbc: 0 }
+      stage.intraday || latestIsToday
+        ? { code: c.code, lbc: c.lbc }
+        : { code: c.code, lbc: 0 }
     )
     const gene = geneScore({
       stock: c,
@@ -3169,8 +3179,12 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
       }
     })
     const node = nodeModelOf({ ...c, weak }, sector, dashboard.sentiment)
-    /* 昨日 lbc 板，今天冲 lbc+1 板；3–4 板正是三板组核按钮高发区 */
-    const boardToday = c.fromPool ? Math.max(1, num(c.lbc, 0) + 1) : 1
+    /* 昨日 lbc 板，今天冲 lbc+1 板；若涨停池已是今天，lbc 就是今天的板数，不能再 +1 */
+    const boardToday = c.fromPool
+      ? latestIsToday
+        ? Math.max(1, num(c.lbc, 0))
+        : Math.max(1, num(c.lbc, 0) + 1)
+      : 1
     const nuclear = nuclearRiskOf({
       stock: c,
       sector,
@@ -3256,14 +3270,16 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
       reasons.push(
         `「${c.sector}」${
           c.sectorTodayCount != null
-            ? `${stage.intraday ? '今' : '昨'} ${c.sectorTodayCount} 家涨停`
+            ? `${stage.intraday || latestIsToday ? '今' : '昨'} ${c.sectorTodayCount} 家涨停`
             : '板块候选'
         }` +
           `${c.sectorReady ? ' · 三关通过' : ''}`
       )
     }
     if (c.fromPool) {
-      reasons.push(`昨日 ${c.lbc} 板 · ${c.firstSealLabel} 首封 · 封单 ${round(c.sealRatio, 2)}%`)
+      reasons.push(
+        `${latestIsToday ? '今日已封' : '昨日'} ${c.lbc} 板 · ${c.firstSealLabel} 首封 · 封单 ${round(c.sealRatio, 2)}%`
+      )
     }
     if (pathInfo && pathInfo.weakToStrong) reasons.push(`竞价路径：${pathLabel}`)
     if (c.reversalWatch) {
@@ -3309,7 +3325,7 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     if (liveStrongKnown && liveStrong < 2) risks.push('同板块共振不足 2 只，可能只是孤军')
     if (!c.sectorReady) risks.push('板块三关未过，只能观察，不构成隔夜依据')
     if (c.lbc >= 5) risks.push('高位股，分歧时波动放大')
-    if (c.blowCount > 0) risks.push(`昨日炸板 ${c.blowCount} 次`)
+    if (c.blowCount > 0) risks.push(`${latestIsToday ? '今日' : '昨日'}炸板 ${c.blowCount} 次`)
     if (!c.fromPool) risks.push('非涨停池成员，缺少昨日封板质量数据')
     if (c.reversalWatch) risks.push('反包票不在昨日涨停池，缺封板质量，只按观察处理')
     if (pathInfo && pathInfo.underwater && !pathInfo.weakToStrong) {
@@ -3328,7 +3344,7 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
       if (c.amountRatio != null && c.amountRatio >= 5) tags.push('竞价放量')
     }
     if (liveStrong >= 2) tags.push('板块共振')
-    if (c.fromPool && c.lbc >= 3) tags.push('昨日高位')
+    if (c.fromPool && c.lbc >= 3) tags.push(latestIsToday ? '高位' : '昨日高位')
     if (nuclear.level === 'high') tags.push('三板组高危')
     else if (nuclear.level === 'mid') tags.push('防核按钮')
     if (c.sectorReady) tags.push('三关通过')
@@ -3417,7 +3433,7 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
       source: c.reversalWatch
         ? '反包观察池'
         : c.fromPool
-          ? stage.intraday
+          ? stage.intraday || latestIsToday
             ? '今日涨停池'
             : '昨日涨停池'
           : c.scanned
@@ -3533,7 +3549,7 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
           count: reversal.items.length
         }
       : null,
-    pathStats: stage.intraday ? null : pathSnapshot(tradeDate),
+    pathStats: stage.intraday ? null : pathSnapshot(todayStamp),
     alertFunnel,
     alertBoardReady,
     tail: tailBoard,
