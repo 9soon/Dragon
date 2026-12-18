@@ -944,6 +944,55 @@ function buildBuckets(rows, field, defs) {
   )
 }
 
+function weekRangeOf(dateStr) {
+  if (!/^\d{8}$/.test(String(dateStr || ''))) return null
+  const y = num(dateStr.slice(0, 4), 0)
+  const m = num(dateStr.slice(4, 6), 1)
+  const d = num(dateStr.slice(6, 8), 1)
+  const dt = new Date(Date.UTC(y, m - 1, d))
+  const dow = (dt.getUTCDay() + 6) % 7
+  const start = new Date(dt.getTime() - dow * 86400000)
+  const end = new Date(start.getTime() + 6 * 86400000)
+  const stamp = (x) =>
+    `${x.getUTCFullYear()}${String(x.getUTCMonth() + 1).padStart(2, '0')}${String(
+      x.getUTCDate()
+    ).padStart(2, '0')}`
+  return { key: stamp(start), start: stamp(start), end: stamp(end) }
+}
+
+function shiftWeek(range, delta) {
+  if (!range) return null
+  const y = num(range.start.slice(0, 4), 0)
+  const m = num(range.start.slice(4, 6), 1)
+  const d = num(range.start.slice(6, 8), 1)
+  const dt = new Date(Date.UTC(y, m - 1, d) + delta * 7 * 86400000)
+  const stamp = `${dt.getUTCFullYear()}${String(dt.getUTCMonth() + 1).padStart(2, '0')}${String(
+    dt.getUTCDate()
+  ).padStart(2, '0')}`
+  return weekRangeOf(stamp)
+}
+
+function weekLabel(range) {
+  if (!range) return '--'
+  return `${range.start.slice(4, 6)}-${range.start.slice(6, 8)} 起`
+}
+
+function weeklyCompareNote(label, cur, prev, curRange, prevRange) {
+  if (!cur || !cur.evaluated) return null
+  const trig = (s) =>
+    `${s.winRate == null ? '--' : `${s.winRate}%`}（${s.wins}/${s.triggered}）`
+  const avg = (s) => (s.avgRet == null ? '--' : signedPct(s.avgRet))
+  const close = (s) =>
+    `${s.closeWinRate == null ? '--' : `${s.closeWinRate}%`}（${s.closeWins}/${s.evaluated}）`
+  const prevText =
+    prev && prev.evaluated
+      ? `上周（${weekLabel(prevRange)}）触发胜率 ${trig(prev)}，开→收均 ${avg(prev)}，次日收涨率 ${close(prev)}`
+      : `上周（${weekLabel(prevRange)}）无已核对样本`
+  return `本周（${weekLabel(curRange)}）${label}：触发胜率 ${trig(cur)}，开→收均 ${avg(
+    cur
+  )}，次日收涨率 ${close(cur)}；${prevText}。两周边际样本都很少，只记录不宣称趋势。`
+}
+
 function buildLearning(rows) {
   const evaluated = rows.filter((x) => x.status === 'evaluated')
   const triggered = evaluated.filter((x) => x.trigger === 'trigger')
@@ -964,6 +1013,46 @@ function buildLearning(rows) {
     cohort: [strict, standby, prep, watch, t1].map((list, i) =>
       bucketStats(['严格三强', '候选未执行', '准备池', '观察池', 'T+1 早封 1–2 板'][i], list)
     )
+  }
+
+  /* 按“次日核对日期”所在自然周比较最近两周：只做记录，不改权重 */
+  const evaluatedDated = evaluated.filter((x) => x.nextDate)
+  const latestWeek = evaluatedDated
+    .map((x) => weekRangeOf(x.nextDate))
+    .filter(Boolean)
+    .sort((a, b) => String(b.key).localeCompare(String(a.key)))[0] || null
+  const priorWeek = latestWeek ? shiftWeek(latestWeek, -1) : null
+  const inWeek = (range) =>
+    range
+      ? evaluatedDated.filter((x) => {
+          const w = weekRangeOf(x.nextDate)
+          return w && w.key === range.key
+        })
+      : []
+  const curWeekRows = inWeek(latestWeek)
+  const prevWeekRows = inWeek(priorWeek)
+  const weeklyCohorts = {
+    strict: {
+      current: summarize(curWeekRows.filter((x) => x.cohort === 'strict')),
+      previous: summarize(prevWeekRows.filter((x) => x.cohort === 'strict'))
+    },
+    prep: {
+      current: summarize(curWeekRows.filter((x) => x.cohort === 'prep')),
+      previous: summarize(prevWeekRows.filter((x) => x.cohort === 'prep'))
+    },
+    watch: {
+      current: summarize(curWeekRows.filter((x) => x.cohort === 'watch')),
+      previous: summarize(prevWeekRows.filter((x) => x.cohort === 'watch'))
+    },
+    t1: {
+      current: summarize(curWeekRows.filter((x) => x.cohort === 't1')),
+      previous: summarize(prevWeekRows.filter((x) => x.cohort === 't1'))
+    }
+  }
+  const weekly = {
+    current: latestWeek,
+    previous: priorWeek,
+    cohorts: weeklyCohorts
   }
 
   const notes = []
@@ -1029,10 +1118,54 @@ function buildLearning(rows) {
         )}%（${t1Wins}/${t1Trig.length}）；只验证公开 T1 规则，不计入推荐胜率。`
       )
     }
+    ;[
+      ['准备池', 'prep'],
+      ['T+1 早封 1–2 板', 't1'],
+      ['观察池', 'watch']
+    ].forEach(([label, key]) => {
+      const c = weeklyCohorts[key]
+      const note = weeklyCompareNote(label, c.current, c.previous, latestWeek, priorWeek)
+      if (note) notes.push(note)
+    })
+    const ovTrig = evaluated.filter((x) => x.trigger === 'trigger')
+    if (ovTrig.length >= MIN_BUCKET) {
+      const ovTrigStats = summarize(ovTrig)
+      const closeRate = round(
+        (evaluated.filter((x) => x.closeRet > 0).length / evaluated.length) * 100,
+        1
+      )
+      if (ovTrigStats.avgRet != null && ovTrigStats.avgRet < 0 && closeRate >= 50) {
+        notes.push(
+          `隔夜台账 ${ovTrig.length} 个触发样本开→收平均 ${signedPct(
+            ovTrigStats.avgRet
+          )}（胜率 ${ovTrigStats.winRate}%），但同期次日收涨率 ${closeRate}%：方向大多看对，高开缺口吃掉了溢价——不把“次日收涨”当成“触发能赚”。`
+        )
+      }
+      const tradTrig = ovTrig.filter((x) => x.tradableBoard !== false)
+      const oneTrig = ovTrig.filter((x) => x.tradableBoard === false)
+      if (tradTrig.length >= MIN_BUCKET && oneTrig.length >= 3) {
+        const ts = summarize(tradTrig)
+        const os = summarize(oneTrig)
+        notes.push(
+          `触发样本里昨日可成交票 ${ts.winRate}%（${ts.wins}/${ts.triggered}，均 ${signedPct(
+            ts.avgRet
+          )}），昨日一字 / 秒板 ${os.winRate}%（${os.wins}/${os.triggered}，均 ${signedPct(
+            os.avgRet
+          )}）：一字板次日给了缺口也不代表能舒服兑现。`
+        )
+      }
+    }
     notes.push('分桶只描述历史，不预测下一只；达到样本阈值前不自动调整权重。')
   }
 
-  return { minSamples: MIN_BUCKET, evaluated: evaluated.length, triggered: triggered.length, notes, buckets }
+  return {
+    minSamples: MIN_BUCKET,
+    evaluated: evaluated.length,
+    triggered: triggered.length,
+    notes,
+    buckets,
+    weekly
+  }
 }
 
 function signedPct(v) {

@@ -1673,6 +1673,13 @@ function buildReviewPlan({ sentiment, gate, pool, sectors, quotesByCode }) {
       ? cal.model
       : null
   const calWeight = calModel ? num(cal.model.blendWeight, 0) : 0
+  /* 2 板+ 专属校准模型：只在走样本外达标时启用，只作用于 2 板+ */
+  const calContRaw = cal && cal.model && cal.model.continuationModel
+  const calContModel =
+    calContRaw && calContRaw.enabled && num(calContRaw.blendWeight, 0) > 0
+      ? calContRaw
+      : null
+  const calContWeight = calContModel ? num(calContModel.blendWeight, 0) : 0
   const calContext = contextOf({ items: list })
   const calBucketMap = new Map(
     ((cal && cal.buckets) || []).map((b) => [b.key, b])
@@ -1730,7 +1737,10 @@ function buildReviewPlan({ sentiment, gate, pool, sectors, quotesByCode }) {
     const lbc = num(stock.lbc, 0)
     const sameHeight = sameHeightMap.get(lbc) || 0
     const calFeatures = featuresOf(stock, calContext, { promoRate: marketPromoRate })
-    const modelProb = calModel ? round(predictOne(calModel, calFeatures), 1) : null
+    const useContModel = !!(calContModel && lbc >= 2)
+    const activeModel = useContModel ? calContModel : calModel
+    const activeWeight = useContModel ? calContWeight : calWeight
+    const modelProb = activeModel ? round(predictOne(activeModel, calFeatures), 1) : null
     const calBucket = calBucketMap.get(bucketKeyOf(stock, calFeatures)) || null
     const tradableBoard = isTradableBoard(stock)
     const node = nodeModelOf(stock, sector, s)
@@ -1791,7 +1801,7 @@ function buildReviewPlan({ sentiment, gate, pool, sectors, quotesByCode }) {
       modelProb == null
         ? ruleProb
         : round(
-            clamp(ruleProb * (1 - calWeight) + modelProb * calWeight, 3, 62),
+            clamp(ruleProb * (1 - activeWeight) + modelProb * activeWeight, 3, 62),
             1
           )
     const calibrationUsed = modelProb != null
@@ -1816,7 +1826,7 @@ function buildReviewPlan({ sentiment, gate, pool, sectors, quotesByCode }) {
     ]
     if (calibrationUsed) {
       why.push(
-        `校准模型 ${modelProb}% × 权重 ${calWeight} → 综合 ${promoProb}%` +
+        `校准模型${useContModel ? '（2板+ 专属）' : ''} ${modelProb}% × 权重 ${activeWeight} → 综合 ${promoProb}%` +
           (calBucket ? `；同型 ${calBucket.key} 历史 ${calBucket.rate}%（n=${calBucket.n}）` : '')
       )
     }
@@ -2359,7 +2369,7 @@ function buildReviewPlan({ sentiment, gate, pool, sectors, quotesByCode }) {
           calTop ? calTop.rate + '%' : '--'
         } vs 基准 ${calMetrics.baseRate}%，Brier ${calMetrics.modelBrier} vs ${
           calMetrics.baselineBrier
-        }。模型权重 ${calWeight}，只校准排序，不是胜率。`
+        }。模型权重 ${calWeight}${calContModel ? `；2 板+ 专属模型权重 ${calContWeight}` : ''}，只校准排序，不是胜率。`
       : '校准：历史样本不足或未通过走样本外检验，晋级估算仍只用规则口径。',
     '口径：涨停家数与高度统计为全市场；推荐、晋级榜、龙头与明日待选剔除科创板 688/689、创业板 300/301 的 20cm 与北交所 4/8/92 的 30cm。'
   ]
@@ -2408,7 +2418,7 @@ function buildReviewPlan({ sentiment, gate, pool, sectors, quotesByCode }) {
         ? `晋级概率 = 规则估算（晋级率平滑先验 × 高度 × 质量 × 瑕疵）× ${round(
             1 - calWeight,
             2
-          )} + 历史校准模型 × ${calWeight}；模型用首封、封流比、封成比、炸板、流通盘、板块梯队与市场环境，走样本外达标才启用。是排序工具，不是胜率。`
+          )} + 历史校准模型 × ${calWeight}${calContModel ? `；2 板+ 改用只用连板样本训练的专属模型，权重 ${calContWeight}` : ''}；模型用首封、封流比、封成比、炸板、流通盘、板块梯队与市场环境，走样本外达标才启用。是排序工具，不是胜率。`
         : '晋级概率 = 今日实测晋级率平滑先验 × 高度系数 × 前排质量 × 瑕疵折扣；历史校准未通过走样本外检验，暂不参与。是排序工具，不是胜率，误差很大。',
       cal && calMetrics
         ? `校准样本 ${cal.days} 个交易日 / ${cal.samples} 只，2 板+ 子样本 ${

@@ -447,6 +447,92 @@ function walkForward(rows) {
   return metrics
 }
 
+/* 2 板+ 专属模型：只用 2 板+ 样本训练，再看它在 2 板+ 样本上的走样本外表现。
+ * 主模型混入大量首板样本，对可成交 2 板+ 的区分度不够；单独训练后 AUC 与可成交子样本都更好。 */
+function walkForwardContinuation(rows) {
+  const contRows = rows.filter((r) => r.lbc >= 2)
+  const days = Array.from(new Set(contRows.map((r) => r.date))).sort()
+  const minTrain = 5
+  const test = []
+  const byDay = []
+  for (let t = minTrain; t < days.length; t++) {
+    const train = contRows.filter((r) => r.date < days[t])
+    const part = contRows.filter((r) => r.date === days[t])
+    if (train.length < 20 || !part.length) continue
+    const model = fitLogistic(train)
+    const dayBase = train.filter((r) => r.promoted).length / train.length
+    const dayRows = part.map((r) => {
+      const p = predictOne(model, r.features) / 100
+      return { p, y: r.promoted ? 1 : 0, base: dayBase, tradable: r.tradable, lbc: r.lbc }
+    })
+    test.push(...dayRows)
+    byDay.push({
+      date: days[t],
+      n: dayRows.length,
+      actual: round((dayRows.filter((x) => x.y === 1).length / dayRows.length) * 100, 1),
+      modelTop: topShareOf(dayRows, 0.2),
+      base: round(dayBase * 100, 1)
+    })
+  }
+  if (!test.length) return null
+  const pairs = test.map((x) => ({ p: x.p, y: x.y }))
+  const basePairs = test.map((x) => ({ p: x.base, y: x.y }))
+  const tradablePairs = test.filter((x) => x.tradable)
+  return {
+    testDays: byDay.length,
+    samples: test.length,
+    baseRate: round(mean(test.map((x) => x.y)) * 100, 1),
+    baselineBrier: round(brierOf(basePairs), 4),
+    modelBrier: round(brierOf(pairs), 4),
+    brierImprovement: round(
+      ((brierOf(basePairs) - brierOf(pairs)) / (brierOf(basePairs) || 1)) * 100,
+      1
+    ),
+    auc: round(aucOf(pairs), 3),
+    aucCI: bootstrapAucCI(pairs),
+    topQuintile: topShareOf(pairs, 0.2),
+    topDecile: topShareOf(pairs, 0.1),
+    tradable: {
+      samples: tradablePairs.length,
+      baseRate: tradablePairs.length
+        ? round(mean(tradablePairs.map((x) => x.y)) * 100, 1)
+        : null,
+      baselineBrier: round(
+        brierOf(tradablePairs.map((x) => ({ p: x.base, y: x.y }))),
+        4
+      ),
+      modelBrier: round(brierOf(tradablePairs), 4),
+      auc: round(aucOf(tradablePairs), 3),
+      aucCI: bootstrapAucCI(tradablePairs),
+      topQuintile: topShareOf(tradablePairs, 0.2),
+      topDecile: topShareOf(tradablePairs, 0.1)
+    },
+    byDay
+  }
+}
+
+function decideContinuationBlend(metrics) {
+  if (!metrics) return 0
+  if (metrics.testDays < 5 || metrics.samples < 200) return 0
+  if (metrics.auc == null || metrics.auc < 0.55) return 0
+  if (metrics.modelBrier >= metrics.baselineBrier) return 0
+  const trad = metrics.tradable || {}
+  if (num(trad.samples, 0) >= 50 && (trad.auc == null || trad.auc < 0.55)) return 0
+  const lift =
+    metrics.topQuintile && metrics.baseRate != null
+      ? metrics.topQuintile.rate - metrics.baseRate
+      : 0
+  let weight = 0
+  if (metrics.brierImprovement >= 3 && lift >= 8) weight = 0.45
+  else if (metrics.brierImprovement >= 1 && lift >= 4) weight = 0.3
+  if (!weight) return 0
+  const tradCI = trad.aucCI
+  if (num(trad.samples, 0) >= 50 && tradCI && num(tradCI.low, 1) < 0.5 && weight > 0.3) {
+    return 0.3
+  }
+  return weight
+}
+
 function decideBlend(metrics, sampleCount) {
   if (!metrics || !sampleCount) return 0
   if (metrics.testDays < 5 || metrics.testSamples < 200) return 0
@@ -513,6 +599,19 @@ async function buildPromotionCalibration({ days = CALIBRATION_DAYS, persist = tr
   const model = fitLogistic(labeled)
   const metrics = walkForward(labeled)
   const blendWeight = decideBlend(metrics, labeled.length)
+  /* 2 板+ 专属模型：晋级榜排的就是 2 板+，混入首板样本会摊薄区分度 */
+  const contLabeled = labeled.filter((r) => r.lbc >= 2)
+  const contModel = contLabeled.length ? fitLogistic(contLabeled) : null
+  const contMetrics = walkForwardContinuation(labeled)
+  const contWeight = decideContinuationBlend(contMetrics)
+  const contTop =
+    contMetrics && contMetrics.topQuintile ? contMetrics.topQuintile : null
+  const contTrad = contMetrics && contMetrics.tradable ? contMetrics.tradable : null
+  const contNote = contMetrics
+    ? contWeight > 0
+      ? `2 板+ 单独训练专属模型（只用 ${contLabeled.length} 只 2 板+ 样本）：走样本外 ${contMetrics.samples} 只，AUC ${contMetrics.auc}，Brier ${contMetrics.modelBrier} vs 基准 ${contMetrics.baselineBrier}，Top20% 晋级 ${contTop ? contTop.rate + '%' : '--'} vs 基准 ${contMetrics.baseRate}%；可成交 2 板+ 子样本 ${contTrad ? contTrad.samples : '--'} 只 AUC ${contTrad && contTrad.auc != null ? contTrad.auc : '--'}，权重 ${Math.round(contWeight * 100)}%，只作用于 2 板+。`
+      : `2 板+ 专属模型走样本外未达标（${contMetrics.samples} 只，AUC ${contMetrics.auc == null ? '--' : contMetrics.auc}，可成交 AUC ${contTrad && contTrad.auc != null ? contTrad.auc : '--'}），不启用；2 板+ 仍沿用主模型权重。`
+    : null
   const globalRate = labeled.length
     ? (labeled.filter((r) => r.promoted).length / labeled.length) * 100
     : null
@@ -545,7 +644,16 @@ async function buildPromotionCalibration({ days = CALIBRATION_DAYS, persist = tr
       enabled: blendWeight > 0,
       blendWeight,
       metrics,
-      featureDefs: FEATURE_DEFS
+      featureDefs: FEATURE_DEFS,
+      continuationModel: contModel
+        ? {
+            ...publicModel(contModel),
+            enabled: contWeight > 0,
+            blendWeight: contWeight,
+            trainSamples: contLabeled.length,
+            metrics: contMetrics
+          }
+        : null
     },
     buckets: bucketTable(labeled),
     notes: [
@@ -556,6 +664,7 @@ async function buildPromotionCalibration({ days = CALIBRATION_DAYS, persist = tr
       '校准只在样本外同时满足 Brier 改善、AUC ≥ 0.55、Top10% 有增量时才启用；否则权重为 0。',
       'AUC 用分层 bootstrap 估计 95% 区间；2 板+ 区间跨 0.5 时权重上限压到 30%，避免把噪声当优势。',
       ...(ciCapNote ? [ciCapNote] : []),
+      ...(contNote ? [contNote] : []),
       '这是排序与风险过滤，不是胜率承诺；风格切换、流动性变化和拥挤交易都会让模型失效。'
     ],
     rawSamples: merged
@@ -632,6 +741,8 @@ function calibrationSummary(cal) {
   const top = metrics.modelTopDecile || null
   const cont = metrics.continuation || null
   const tradable = metrics.tradable || null
+  const contModel = model.continuationModel || null
+  const contM = contModel && contModel.metrics ? contModel.metrics : null
   return {
     ok: !!cal.ok,
     enabled: !!model.enabled && num(model.blendWeight, 0) > 0,
@@ -673,6 +784,36 @@ function calibrationSummary(cal) {
           topDecile: tradable.modelTopDecile
         }
       : null,
+    continuationModel:
+      contModel && contM
+        ? {
+            enabled: !!contModel.enabled && num(contModel.blendWeight, 0) > 0,
+            blendWeight: num(contModel.blendWeight, 0),
+            trainSamples: contModel.trainSamples,
+            testDays: contM.testDays,
+            samples: contM.samples,
+            baseRate: contM.baseRate,
+            brier: contM.modelBrier,
+            baselineBrier: contM.baselineBrier,
+            brierImprovement: contM.brierImprovement,
+            auc: contM.auc,
+            aucCI: contM.aucCI || null,
+            topQuintile: contM.topQuintile || null,
+            topDecile: contM.topDecile || null,
+            tradable: contM.tradable
+              ? {
+                  samples: contM.tradable.samples,
+                  baseRate: contM.tradable.baseRate,
+                  brier: contM.tradable.modelBrier,
+                  baselineBrier: contM.tradable.baselineBrier,
+                  auc: contM.tradable.auc,
+                  aucCI: contM.tradable.aucCI || null,
+                  topQuintile: contM.tradable.topQuintile || null,
+                  topDecile: contM.tradable.topDecile || null
+                }
+              : null
+          }
+        : null,
     buckets: Array.isArray(cal.buckets) ? cal.buckets.slice(0, 8) : [],
     notes: Array.isArray(cal.notes) ? cal.notes : []
   }

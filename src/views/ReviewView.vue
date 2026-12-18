@@ -1437,6 +1437,25 @@ function tierTone(v) {
               [{{ calibration.tradable.aucCI.low }}–{{ calibration.tradable.aucCI.high }}]
             </template>。
           </p>
+          <p v-if="calibration.continuationModel" class="cal-line">
+            2 板+ 专属模型（只用连板样本训练）：
+            {{ calibration.continuationModel.enabled ? `权重 ${Math.round(calibration.continuationModel.blendWeight * 100)}%` : '未启用' }}，
+            走样本外 {{ calibration.continuationModel.samples }} 只，AUC
+            {{ calibration.continuationModel.auc == null ? '--' : calibration.continuationModel.auc }}
+            <template v-if="calibration.continuationModel.aucCI">
+              [{{ calibration.continuationModel.aucCI.low }}–{{ calibration.continuationModel.aucCI.high }}]
+            </template>，
+            Top20% 晋级
+            {{ calibration.continuationModel.topQuintile ? calibration.continuationModel.topQuintile.rate + '%' : '--' }}
+            vs 基准 {{ calibration.continuationModel.baseRate }}%
+            <template v-if="calibration.continuationModel.tradable">
+              ；可成交 2 板+ {{ calibration.continuationModel.tradable.samples }} 只 AUC
+              {{ calibration.continuationModel.tradable.auc == null ? '--' : calibration.continuationModel.tradable.auc }}
+              <template v-if="calibration.continuationModel.tradable.aucCI">
+                [{{ calibration.continuationModel.tradable.aucCI.low }}–{{ calibration.continuationModel.tradable.aucCI.high }}]
+              </template>
+            </template>。
+          </p>
           <div v-if="calBuckets.length" class="cal-buckets">
             <div class="cal-bucket-head"><span>同型样本</span><span>样本</span><span>晋级率</span></div>
             <div v-for="b in calBuckets" :key="b.key" class="cal-bucket-row">
