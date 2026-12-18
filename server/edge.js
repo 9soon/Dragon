@@ -2539,12 +2539,33 @@ function candidateUniverse(dashboard) {
     if (!relevant) continue
     if (num(sector.heat, 0) < 45) continue
     for (const stock of sector.stocks || []) {
-      if (!stock || !stock.code || entries.has(stock.code)) continue
+      if (!stock || !stock.code) continue
       if (!/^\d{6}$/.test(stock.code)) continue
       if (/ST|退/i.test(stock.name || '')) continue
       if (num(stock.lbc, 0) < 2) continue
       if (num(stock.price, null) == null) continue
       const core = coreAdjustOf(stock, sector)
+      const existing = entries.get(stock.code)
+      if (existing) {
+        /* 中军 pick 来自实时成分股，连板 / 首封 / 封单口径都是 0；
+         * 同票若也在涨停池连板，改用涨停池数据重算，避免被旧口径挤出准备池 */
+        if (num(existing.stock.lbc, 0) >= num(stock.lbc, 0)) continue
+        const merged = {
+          ...existing.stock,
+          ...stock,
+          sector: sector.name,
+          sectorKey: sector.key,
+          role: 'core',
+          roleLabel: core.label,
+          baseScore: null,
+          coreClass: core.label,
+          fromCoreScan: true
+        }
+        /* 旧基因分是按 0 板 / 首封 -- 算的，删掉让 prepRank 用涨停池数据重算 */
+        delete merged.gene
+        entries.set(stock.code, { stock: merged, sector })
+        continue
+      }
       entries.set(stock.code, {
         stock: {
           ...stock,
