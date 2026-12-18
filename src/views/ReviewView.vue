@@ -88,6 +88,26 @@ const rejected = computed(
 const planReview = computed(() => (plan.value && plan.value.review) || [])
 const calibration = computed(() => (plan.value && plan.value.calibration) || null)
 const calBuckets = computed(() => (calibration.value && calibration.value.buckets) || [])
+const calTrigger = computed(() => (calibration.value && calibration.value.trigger) || null)
+const calTriggerRules = computed(() => {
+  const t = calTrigger.value
+  if (!t || !t.rules) return []
+  const defs = [
+    ['weakSealTop5', '弱封转强每日 Top5', '同上画像，每日按首封最晚→封单最薄取前 5，T+1 弱封转强观察口径'],
+    ['weakSeal', '弱封转强全样本', '1–2 板、可成交、0 炸板、午后封或封单 <0.5%，不取 Top5 作对照'],
+    ['earlySeal12', '旧早封 1–2 板（已下线）', '近似旧 T+1 早封口径，历史触发带为负，已被弱封转强替代'],
+    ['oneWord12', '一字 / 秒板 1–2 板', '不可成交样本，只作反面参照'],
+    ['contAll', '2 板+ 可成交', '连板样本整体触发带']
+  ]
+  return defs
+    .map(([key, label, note]) => ({ key, label, note, stat: t.rules[key] || null }))
+    .filter((x) => x.stat && x.stat.samples != null)
+})
+const calTriggerProfiles = computed(() => {
+  const t = calTrigger.value
+  if (!t || !Array.isArray(t.profiles)) return []
+  return t.profiles.filter((p) => p && p.samples)
+})
 const showCalibration = ref(false)
 const showRejected = ref(false)
 const hotshot = computed(() => (plan.value && plan.value.hotshot) || null)
@@ -118,6 +138,18 @@ const overnightModeLabel = computed(
       preview: '盘中预演',
       locked: '盘前不追加'
     })[overnightModeKey.value] || '隔夜计划'
+)
+const overnightVetoed = computed(
+  () => (overnightBrief.value && overnightBrief.value.triggerVetoed) || []
+)
+const overnightVetoText = computed(() =>
+  overnightVetoed.value
+    .map((v) => {
+      const wr = v.winRate == null ? '--' : `${v.winRate}%`
+      const ret = v.avgRet == null ? '--' : `${v.avgRet > 0 ? '+' : ''}${v.avgRet}%`
+      return `${v.name}（${v.profile} · 触发 ${v.triggers} 次 · 胜率 ${wr} · 开→收 ${ret}）`
+    })
+    .join('、')
 )
 const tailBrief = computed(() => props.dashboard.tailBrief || null)
 const tailTop = computed(() => ((tailBrief.value && tailBrief.value.items) || []).slice(0, 3))
@@ -211,6 +243,11 @@ const tailShareText = computed(
   () => (recTail.value && recTail.value.share && recTail.value.share.text) || ''
 )
 const tailShareState = ref('')
+const tailLedgerWarning = computed(() => {
+  if (recTail.value && recTail.value.warning) return recTail.value.warning
+  const l = tailBrief.value && tailBrief.value.ledger
+  return l && l.weak && l.text ? l.text : ''
+})
 
 const recReversal = computed(() => (recAudit.value && recAudit.value.reversal) || null)
 const rvWindow = computed(() => (recReversal.value && recReversal.value.window) || {})
@@ -350,6 +387,32 @@ function signed(v, suffix = '%') {
 function retTone(v) {
   if (v == null) return 'is-flat'
   return v > 0 ? 'is-up' : v < 0 ? 'is-down' : 'is-flat'
+}
+
+function triggerVerdictTone(v) {
+  if (v === 'negative') return 'chip--red'
+  if (v === 'positive') return 'chip--green'
+  if (v === 'thin') return 'chip--warn'
+  return 'chip--dim'
+}
+
+function triggerRuleStatText(st) {
+  if (!st) return '--'
+  if (!st.triggers) return `样本 ${st.samples} · 无触发样本`
+  const base = `样本 ${st.samples} · 触发 ${st.triggers} 次 / ${st.days} 日 · 胜率 ${
+    st.winRate == null ? '--' : `${st.winRate}%`
+  } · 开→收 ${signed(st.avgRet)}`
+  const ex = st.topDay
+    ? ` · 剔除最大单日 ${shortDate(st.topDay)}（${st.topDayN} 次）后 ${st.exTriggers} 次，胜率 ${
+        st.exWinRate == null ? '--' : `${st.exWinRate}%`
+      } · 开→收 ${signed(st.exAvgRet)}`
+    : ''
+  return base + ex
+}
+
+function triggerProfileCell(p) {
+  if (!p || !p.triggers) return '--'
+  return `${p.winRate == null ? '--' : `${p.winRate}%`} / ${signed(p.avgRet)}`
 }
 
 function shortDate(stamp) {
@@ -594,6 +657,11 @@ function tierTone(v) {
                 <span class="mono">{{ c.code }}</span>
                 <span class="chip chip--dim">{{ c.lbc }} 板</span>
                 <span class="night-sector">{{ c.sector }}</span>
+                <span
+                  v-if="c.triggerCheck"
+                  class="chip"
+                  :class="triggerVerdictTone(c.triggerCheck.verdict)"
+                >{{ c.triggerProfile }} · {{ c.triggerCheck.verdictLabel }}</span>
               </div>
               <div class="night-meta">
                 <span>隔夜分 <b>{{ c.score }}</b></span>
@@ -618,6 +686,10 @@ function tierTone(v) {
           </p>
         </div>
 
+        <p v-if="overnightVetoed.length" class="night-risk">
+          触发带负期望已移出三强 / 准备池：{{ overnightVetoText }}
+        </p>
+
         <p class="night-note">
           <template v-if="overnightFinal">
             盘后定稿，可作为隔夜条件单草稿：竞价高开 +1%–4% 才执行，高开 &gt;6% 放弃，低开 &lt; -2% 放弃；
@@ -626,7 +698,7 @@ function tierTone(v) {
           <template v-else>
             当前是「{{ overnightModeLabel }}」，只作预演，不能作为挂单依据；15:00 后重算才可能定稿。
           </template>
-          今日一字 / 秒板不进三强；跳空、滑点与停牌都可能让计划失效。
+          今日一字 / 秒板不进三强，也不进准备池；触发带负期望画像同样移出三强与准备池，只写风险提示。跳空、滑点与停牌都可能让计划失效。
         </p>
       </div>
     </section>
@@ -716,7 +788,7 @@ function tierTone(v) {
             >
           </span>
           <span v-if="onT1.samples">
-            T+1 早封 1–2 板（只观察）：核对 {{ onT1.evaluated || 0 }} · 次日收涨
+            T+1 弱封转强 1–2 板（只观察）：核对 {{ onT1.evaluated || 0 }} · 次日收涨
             {{ onT1.closeWins || 0 }}/{{ onT1.evaluated || 0 }} · 触发
             {{ onT1.triggered || 0 }}<template v-if="onT1.winRate != null">
               · 胜率 {{ onT1.winRate }}%</template
@@ -873,9 +945,9 @@ function tierTone(v) {
         </div>
 
         <p class="rec-note">
-          隔夜台账只记录 15:00 后定稿的计划；只有三关 + 情绪修复/主升的候选才算严格三强，是唯一按“推荐”统计的样本。情绪未确认的候选、准备池、观察池与 T+1 早封 1–2 板只作对照，不挂单、不计入推荐胜率。
+          隔夜台账只记录 15:00 后定稿的计划；只有三关 + 情绪修复/主升的候选才算严格三强，是唯一按“推荐”统计的样本。情绪未确认的候选、准备池、观察池与 T+1 弱封转强 1–2 板只作对照，不挂单、不计入推荐胜率。今日一字 / 秒板与触发带负期望画像不进三强 / 准备池。
           执行口径固定为竞价高开 1%–4% 触发，&gt;6% 放弃，&lt;-2% 放弃；一字 / 秒板不进严格三强。
-          T+1 早封 1–2 板口径：1–2 板、10:30 前首封、0 炸板、封单 ≥0.5%、换手 1.5–10%、流通 10–300 亿、同板块 ≥2 家；只验证规则，不是买入建议。
+          T+1 弱封转强 1–2 板口径：1–2 板、今日可成交、0 炸板、午后封（首封晚于 11:30）或薄封（封单 &lt;0.5%），每日按首封最晚→封单最薄取前 5；只验证规则，不是买入建议。
           样本少于 5 只只展示方向，不自动调权重；不补造历史。
         </p>
       </div>
@@ -892,6 +964,9 @@ function tierTone(v) {
           <span class="chip" :class="tailTone">{{ tailBrief.statusLabel }}</span>
           <p>{{ tailBrief.reason }}</p>
         </div>
+        <p v-if="tailLedgerWarning" class="rec-caveat tail-ledger-warn">
+          ! {{ tailLedgerWarning }}
+        </p>
 
         <div v-if="tailTop.length" class="night-list">
           <article v-for="(t, i) in tailTop" :key="t.code" class="night-row">
@@ -1302,6 +1377,7 @@ function tierTone(v) {
                 <span class="promo-sector">{{ item.sector }}</span>
                 <span class="promo-node">{{ item.nodeLabel }} {{ item.nodeScore }}</span>
                 <span v-if="!item.tradableBoard" class="chip chip--warn">一字 / 秒板</span>
+                <span v-if="item.triggerVeto" class="chip chip--red">触发带负期望</span>
                 <span
                   v-if="item.nuclearLevel && item.nuclearLevel !== 'low'"
                   class="nuke-chip"
@@ -1462,6 +1538,31 @@ function tierTone(v) {
               <span>{{ b.key }}</span><span>{{ b.n }}</span><b>{{ b.rate }}%</b>
             </div>
           </div>
+          <div v-if="calTrigger" class="cal-trigger">
+            <div class="cal-bucket-head">
+              <span>触发带体检 · 次日高开 1%–4% 后开盘→收盘</span>
+              <span>{{ calTrigger.sampleRows }} 行 / {{ calTrigger.days }} 日</span>
+            </div>
+            <p class="cal-line">
+              样本 {{ calTrigger.fromDate }}–{{ calTrigger.toDate }}（{{ calTrigger.sampleRows }} 行，缺失 K 线
+              {{ calTrigger.missingBars }} 行）；按“板位 × 封板形态”画像统计。负期望画像只写入风险提示并移出隔夜三强与准备池，
+              不改变晋级榜排序；同批样本事后统计，不是胜率承诺。
+            </p>
+            <p v-for="r in calTriggerRules" :key="'tr-' + r.key" class="cal-line">
+              <b>{{ r.label }}</b>：{{ triggerRuleStatText(r.stat) }}。<em class="cal-trigger-note">{{ r.note }}</em>
+            </p>
+            <div v-if="calTriggerProfiles.length" class="cal-buckets">
+              <div class="cal-bucket-head"><span>画像</span><span>样本 / 触发</span><span>触发胜率 / 开→收</span></div>
+              <div v-for="p in calTriggerProfiles" :key="'tp-' + p.key" class="cal-bucket-row">
+                <span>
+                  {{ p.key }}
+                  <em class="chip" :class="triggerVerdictTone(p.verdict)">{{ p.verdictLabel }}</em>
+                </span>
+                <span>{{ p.samples }} / {{ p.triggers }}</span>
+                <b>{{ triggerProfileCell(p) }}</b>
+              </div>
+            </div>
+          </div>
           <ul class="cal-notes">
             <li v-for="n in calibration.notes" :key="n">{{ n }}</li>
           </ul>
@@ -1584,7 +1685,8 @@ function tierTone(v) {
           把三家公开打法拆成可检查条件：首板要板块效应，二板看缩量与分歧，只做板块龙一；
           没有合格载体就空仓。明日待选只从板块三关全过、且是板块龙一的 1–2 板里取；
           今日一字 / 秒板买不到，不进明日待选，只观察竞价换手；龙一是 3 板或只过 1–2 关的降为观察。
-          另按公开 T1 选股口径单列「早封 1–2 板」观察：10:30 前首封、0 炸板、同板块 ≥2 家，只做次日验证，不计推荐。
+          另单列「T+1 弱封转强 1–2 板」观察：1–2 板、今日可成交、0 炸板、午后封或封单 &lt;0.5%，每日按首封最晚→封单最薄取前 5，
+          只做次日验证，不计推荐（旧“早封 1–2 板”口径历史触发带为负，已下线）。
           审美分只用于排序，不是胜率；催化未核验前只算待选。
         </p>
       </div>
@@ -1690,7 +1792,7 @@ function tierTone(v) {
 
         <div class="hotshot-watch hotshot-t1">
           <div class="hotshot-subhead">
-            <span>T+1 早封 1–2 板 · 只观察</span>
+            <span>T+1 弱封转强 1–2 板 · 只观察</span>
             <span>
               {{ hotshotT1.length }} 只 · {{ overnightFinal ? '收盘定稿' : '盘中会变 · 收盘后定稿' }}
               · 不计推荐 / 胜率
@@ -1703,6 +1805,7 @@ function tierTone(v) {
                 <span>{{ item.code }}</span>
                 <span>{{ item.lbc }} 板</span>
                 <span>{{ item.sector }}</span>
+                <span v-if="item.sealKind" class="chip chip--dim">{{ item.sealKind }}</span>
                 <em>封 {{ item.firstSealLabel }}</em>
               </div>
               <p>{{ item.why[0] }}</p>
@@ -2656,6 +2759,36 @@ function tierTone(v) {
   overflow: hidden;
 }
 
+.cal-trigger {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line);
+}
+
+.cal-trigger .cal-buckets {
+  margin-top: 6px;
+}
+
+.cal-trigger .cal-buckets .cal-bucket-row {
+  grid-template-columns: minmax(0, 1.4fr) 64px minmax(72px, 1fr);
+}
+
+.cal-trigger .cal-buckets .cal-bucket-row b {
+  text-align: right;
+}
+
+.cal-trigger-note {
+  font-style: normal;
+  color: var(--dim);
+  font-size: 9.5px;
+}
+
+.cal-trigger .cal-bucket-row .chip {
+  margin-left: 4px;
+  font-size: 9px;
+  padding: 1px 5px;
+}
+
 .cal-bucket-head,
 .cal-bucket-row {
   display: grid;
@@ -3268,6 +3401,14 @@ function tierTone(v) {
   font-size: 11px;
   line-height: 1.65;
   color: var(--warn);
+}
+
+.tail-ledger-warn {
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(255, 180, 94, 0.22);
+  border-radius: 6px;
+  background: rgba(255, 180, 94, 0.06);
 }
 
 .rec-today,

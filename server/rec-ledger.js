@@ -45,7 +45,7 @@ const OVERNIGHT_COHORTS = [
   { key: 'standby', field: 'standby', label: '候选未执行', actionable: false },
   { key: 'prep', field: 'prep', label: '准备池', actionable: false },
   { key: 'watch', field: 'watch', label: '观察池', actionable: false },
-  { key: 't1', field: 't1', label: 'T+1 早封 1–2 板', actionable: false }
+  { key: 't1', field: 't1', label: 'T+1 弱封转强 1–2 板', actionable: false }
 ]
 
 const GAP_LABELS = {
@@ -216,8 +216,9 @@ function buildOvernightRecord(dashboard) {
     watch.push(next)
   })
 
-  /* T+1 早封 1–2 板：独立观察口径，允许与准备 / 观察池重叠；
-   * 它只验证这套公开规则，不计入严格推荐，也不影响其他桶的样本 */
+  /* T+1 弱封转强 1–2 板：独立观察口径，允许与准备 / 观察池重叠；
+   * 它只验证这套规则（1–2 板、可成交、0 炸板、午后封或封单 <0.5%），
+   * 不计入严格推荐，也不影响其他桶的样本 */
   const t1 = []
   ;(brief.t1Watch || []).forEach((item, i) => {
     const next = normalizeOvernightItem(item, 't1', i + 1)
@@ -1011,7 +1012,7 @@ function buildLearning(rows) {
     gap: gapBuckets,
     heat: buildBuckets(rows, 'sectorHeat', HEAT_BUCKETS),
     cohort: [strict, standby, prep, watch, t1].map((list, i) =>
-      bucketStats(['严格三强', '候选未执行', '准备池', '观察池', 'T+1 早封 1–2 板'][i], list)
+      bucketStats(['严格三强', '候选未执行', '准备池', '观察池', 'T+1 弱封转强 1–2 板'][i], list)
     )
   }
 
@@ -1112,15 +1113,15 @@ function buildLearning(rows) {
     if (t1Trig.length >= MIN_BUCKET) {
       const t1Wins = t1Trig.filter((x) => x.dayRet > 0).length
       notes.push(
-        `T+1 早封 1–2 板观察口径触发胜率 ${round(
+        `T+1 弱封转强 1–2 板观察口径触发胜率 ${round(
           (t1Wins / t1Trig.length) * 100,
           1
-        )}%（${t1Wins}/${t1Trig.length}）；只验证公开 T1 规则，不计入推荐胜率。`
+        )}%（${t1Wins}/${t1Trig.length}）；只验证弱封转强规则，不计入推荐胜率。`
       )
     }
     ;[
       ['准备池', 'prep'],
-      ['T+1 早封 1–2 板', 't1'],
+      ['T+1 弱封转强 1–2 板', 't1'],
       ['观察池', 'watch']
     ].forEach(([label, key]) => {
       const c = weeklyCohorts[key]
@@ -1218,7 +1219,7 @@ function buildOvernightShare({ window, strict, standby, prep, watch, t1, learnin
   }
   if (t1.samples) {
     lines.push(
-      `T+1 早封 1–2 板（只观察）：已核对 ${t1.evaluated} · 次日收涨 ${closeRateText(
+      `T+1 弱封转强 1–2 板（只观察）：已核对 ${t1.evaluated} · 次日收涨 ${closeRateText(
         t1
       )} · 触发 ${t1.triggered} · 胜率 ${
         t1.winRate == null ? '--' : `${t1.winRate}%`
@@ -1240,7 +1241,7 @@ function buildOvernightShare({ window, strict, standby, prep, watch, t1, learnin
       lines.push(`准备池观察：${latest.prepNames.join('、')}（只观察，不挂单）`)
     }
     if (latest.t1Names && latest.t1Names.length) {
-      lines.push(`T+1 早封 1–2 板观察：${latest.t1Names.join('、')}（独立口径，不计推荐）`)
+      lines.push(`T+1 弱封转强 1–2 板观察：${latest.t1Names.join('、')}（独立口径，不计推荐）`)
     }
   }
   if (learning.notes.length) lines.push(`学习：${learning.notes[0]}`)
@@ -1438,7 +1439,7 @@ async function buildRecAudit({ days = 10 } = {}) {
       '隔夜台账只记录盘后定稿（15:00 后）的隔夜候选；盘中预演不写入，避免计划未定就留样本。',
       '只有三关 + 情绪修复/主升（status=ready）的候选才算严格三强；情绪未确认时页面仍会展示候选，但台账单列“候选未执行”，不计入推荐胜率。',
       '严格三强是唯一按“推荐”统计的样本；候选未执行、准备池与观察池只作对照，不挂单、不计入推荐胜率。',
-      'T+1 早封 1–2 板是独立观察口径：1–2 板、10:30 前首封、0 炸板、封单 ≥0.5%、换手 1.5–10%、流通 10–300 亿、同板块 ≥2 家；允许与准备 / 观察池重叠，只验证规则，不计入推荐胜率。',
+      'T+1 弱封转强 1–2 板是独立观察口径：1–2 板、今日可成交（非一字/秒板）、0 炸板、午后封（首封晚于 11:30）或薄封（封单 <0.5%），每日按首封最晚→封单最薄取前 5；允许与准备 / 观察池重叠，只验证规则，不计入推荐胜率。旧“早封 1–2 板”口径历史触发胜率偏低，已下线。',
       '执行口径固定：竞价高开 1%–4% 触发，>6% 放弃，<-2% 放弃；开→收按次日开盘价近似竞价成交。',
       '一字 / 秒板不进严格三强；准备池、观察池保留“今日一字 / 秒板”标记，只用于对照。',
       '样本少于 5 只只展示方向，不自动调权重；台账从功能上线开始积累，不补造历史。'
@@ -1463,9 +1464,30 @@ async function buildRecAudit({ days = 10 } = {}) {
       : null,
     to: tailDayResults.length ? tailDayResults[0].date : null
   }
+  /* 尾盘台账自我体检：已核对样本达到 5 只后，若次日收涨率 / 收盘溢价 / 触发胜率
+   * 任一项明显偏弱，就把真实数字写进警示，让页面与隔夜计划直接降级为“只观察” */
+  const tailWeak =
+    tailSummary.evaluated >= 5 &&
+    (num(tailSummary.closeWinRate, 0) < 45 ||
+      num(tailSummary.avgCloseRet, 0) < 0 ||
+      (num(tailSummary.triggered, 0) >= 3 &&
+        (num(tailSummary.winRate, 0) < 45 || num(tailSummary.avgRet, 0) < 0)))
+  const tailWarning =
+    tailSummary.evaluated >= 5
+      ? tailWeak
+        ? `尾盘台账偏弱：已核对 ${tailSummary.evaluated} 只，次日收涨 ${closeRateText(
+            tailSummary
+          )}，平均收盘溢价 ${signedPct(tailSummary.avgCloseRet)}；触发 ${
+            tailSummary.triggered
+          } 次胜率 ${
+            tailSummary.winRate == null ? '--' : `${tailSummary.winRate}%`
+          }、开→收均值 ${signedPct(tailSummary.avgRet)}。样本少，只作观察，不挂单，不进隔夜三强 / 条件单。`
+        : null
+      : null
   const tail = {
     window: tailWindow,
     summary: tailSummary,
+    warning: tailWarning,
     days: tailDays,
     share: buildTailShare({
       window: tailWindow,
@@ -1476,7 +1498,10 @@ async function buildRecAudit({ days = 10 } = {}) {
       '尾盘台账只记录 14:30–15:00 收盘留痕的“未涨停中低位收强”观察票；它不是隔夜三强，也不进入条件单草稿。',
       '次日核对：竞价高开 1%–4% 才算触发观察，>5% 视为预期差已兑现，<-2% 放弃；触发胜率按开盘→收盘统计。',
       '次日收涨率 = 次日收盘价高于留痕日收盘价的比例，只衡量方向，不假设一定买得到。',
-      '只保留主板票，20cm 与北交所不进尾盘台账；样本少于 5 只只看方向，不补造历史。'
+      '只保留主板票，20cm 与北交所不进尾盘台账；样本少于 5 只只看方向，不补造历史。',
+      ...(tailWarning
+        ? ['台账已核对样本偏弱时会显式警示：历史数字不支持把它当推荐，仅保留观察，不挂单。']
+        : [])
     ]
   }
 

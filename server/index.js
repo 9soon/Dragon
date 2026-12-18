@@ -598,6 +598,9 @@ async function buildDashboard() {
       acceptable: !!item.acceptable,
       observation: !!item.observation,
       tradableBoard: item.tradableBoard !== false,
+      triggerProfile: item.triggerProfile || '',
+      triggerCheck: item.triggerCheck || null,
+      triggerVeto: !!item.triggerVeto,
       why: (item.why || item.reasons || []).slice(0, 4),
       risks: (item.risks || []).slice(0, 2),
       tags: (item.tags || []).slice(0, 4),
@@ -616,6 +619,9 @@ async function buildDashboard() {
       preparation: (overnight.preparation || []).slice(0, 5).map(trim),
       watchlist: (overnight.watchlist || []).slice(0, 8).map(trim),
       t1Watch: (overnight.t1Watch || []).slice(0, 5).map(trim),
+      t1Candidates: overnight.t1Candidates || 0,
+      t1Note: overnight.t1Note || '',
+      triggerVetoed: (overnight.triggerVetoed || []).slice(0, 5),
       nodeBoard: overnight.nodeBoard || null,
       updatedAt: overnight.generatedAt
     }
@@ -672,6 +678,7 @@ async function buildDashboard() {
       status: tail.status,
       statusLabel: tail.statusLabel,
       reason: tail.reason,
+      ledger: tail.ledger || null,
       window: tail.window,
       active: !!tail.active,
       mode: tail.mode,

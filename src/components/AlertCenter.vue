@@ -238,6 +238,10 @@ function verify(item) {
         </span>
       </div>
 
+      <p v-if="tailBoard.ledger && tailBoard.ledger.weak" class="ac-tail-risk ac-tail-ledger">
+        ! {{ tailBoard.ledger.text }}
+      </p>
+
       <div v-if="tailItems.length" class="ac-tail-list">
         <article v-for="(t, idx) in tailItems" :key="t.code" class="ac-tail-row">
           <div class="ac-tail-line">
@@ -765,6 +769,14 @@ function verify(item) {
   font-size: 10px;
   line-height: 1.5;
   color: #ffb4ac;
+}
+
+.ac-tail-ledger {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-color: rgba(255, 180, 94, 0.22);
+  background: rgba(255, 180, 94, 0.06);
+  color: var(--warn);
 }
 
 .ac-tail-plan {

@@ -40,7 +40,7 @@ const {
   peekReversalWatch,
   ensureReversalWatch
 } = require('./reversal-watch')
-const { recordReversalSignals } = require('./rec-ledger')
+const { recordReversalSignals, peekRecAuditCache } = require('./rec-ledger')
 const { buildMainline } = require('./mainline')
 const { getClusterCatalysts, getTopNews, ensureNews, newsMeta } = require('./news')
 const {
@@ -51,7 +51,9 @@ const {
   featuresOf,
   contextOf,
   bucketKeyOf,
-  isTradableBoard
+  isTradableBoard,
+  triggerProfileKeyOf,
+  triggerCheckOf
 } = require('./calibration')
 
 const PROFILE_FILE = path.join(__dirname, '..', '.cache', 'dragon-profile.json')
@@ -1120,7 +1122,9 @@ function planItemOf(x, rank) {
     risks: x.risks.slice(0, 4),
     riskLevel: x.riskLevel,
     riskShort: x.riskShort,
-    leaderScore: x.leaderScore == null ? null : x.leaderScore
+    leaderScore: x.leaderScore == null ? null : x.leaderScore,
+    triggerProfile: x.triggerKey || null,
+    triggerCheck: x.triggerStats || null
   }
 }
 
@@ -1276,11 +1280,12 @@ function hotshotPlanOf(x) {
 }
 
 /* ------------------------------------------------------------------ *
- * T+1 早封 1–2 板：借鉴公开开源 T1 选股器的 A 类口径
- * - 1–2 板、10:30 前首封、0 炸板、今日可成交（非一字 / 秒板）
- * - 封单 ≥0.5%、换手 1.5–10%、流通 10–300 亿、同板块 ≥2 家涨停
- * - 只做次日观察与台账验证，不占严格三关名额，不计推荐胜率
- * 公开项目的“胜率”多为自报或样本内结果，这里只借口径，不借结论。
+ * T+1 弱封转强 1–2 板（只观察）：来自 2094 行历史样本的触发带研究
+ * - 1–2 板、今日可成交（非一字 / 秒板）、0 炸板
+ * - 午后封（首封晚于 11:30）或薄封（封单 / 流通 < 0.5%）
+ * - 每日按“首封最晚 → 封单最薄”取前 5，次日只验证高开 1%–4% 后的开盘→收盘
+ * - 样本小、单日集中、排序来自同批样本的事后筛选：只观察，不计推荐胜率
+ * 旧“早封 1–2 板”口径在样本里触发带开→收为负，已下线。
  * ------------------------------------------------------------------ */
 function buildT1BoardWatch(items) {
   const list = Array.isArray(items) ? items : []
@@ -1293,38 +1298,39 @@ function buildT1BoardWatch(items) {
     const lbc = num(x.lbc, 0)
     if (lbc < 1 || lbc > 2) continue
     if (!x.tradableBoard) continue
-    if (!x.sector || num(x.sector.todayCount, 0) < 2) continue
-    if (!x.seal || num(x.seal.minutes, 999) > 60) continue
-    if (num(stock.blowCount, 0) > 0) continue
-    const sealRatio = num(x.seal.sealRatio, 0)
-    if (sealRatio < 0.5) continue
-    const turnover = num(stock.turnover, 0)
-    if (turnover < 1.5 || turnover > 10) continue
-    const capYi = num(stock.floatCap, 0) / 1e8
-    if (capYi < 10 || capYi > 300) continue
+    if (!x.seal) continue
+    if (num(stock.blowCount, 0) !== 0) continue
+    const lateSeal = num(x.seal.minutes, 999) > 120
+    const thinSeal = num(x.seal.sealRatio, 0) < 0.5
+    if (!lateSeal && !thinSeal) continue
     if (x.nuclear && x.nuclear.level === 'high') continue
     if (x.nuclearNext && x.nuclearNext.level === 'high') continue
     eligible.push(x)
   }
   eligible.sort(
     (a, b) =>
-      num(a.seal.minutes, 999) - num(b.seal.minutes, 999) ||
-      num(b.seal.sealRatio, 0) - num(a.seal.sealRatio, 0) ||
-      num(b.sector.todayCount, 0) - num(a.sector.todayCount, 0) ||
-      num(b.hotScore, 0) - num(a.hotScore, 0)
+      num(b.seal.minutes, 0) - num(a.seal.minutes, 0) ||
+      num(a.seal.sealRatio, 0) - num(b.seal.sealRatio, 0) ||
+      num(b.hotScore, 0) - num(a.hotScore, 0) ||
+      num(b.sector && b.sector.todayCount, 0) - num(a.sector && a.sector.todayCount, 0) ||
+      String(a.stock.code).localeCompare(String(b.stock.code))
   )
-  return eligible.slice(0, 5).map((x, i) => {
+  const picks = eligible.slice(0, 5).map((x, i) => {
     const stock = x.stock
     const lbc = num(x.lbc, 0)
     const sealRatio = round(num(x.seal.sealRatio, 0), 2)
     const turnover = round(num(stock.turnover, 0), 1)
     const capYi = round(num(stock.floatCap, 0) / 1e8, 1)
-    const sectorCount = num(x.sector.todayCount, 0)
+    const sector = x.sector || null
+    const sectorCount = sector ? num(sector.todayCount, 0) : 0
+    const lateSeal = num(x.seal.minutes, 999) > 120
+    const thinSeal = num(x.seal.sealRatio, 0) < 0.5
+    const sealKind = lateSeal && thinSeal ? '午后薄封' : lateSeal ? '午后封' : '薄封'
     return {
       rank: i + 1,
       code: stock.code,
       name: stock.name,
-      sector: x.sector.name,
+      sector: sector ? sector.name : stock.sector || null,
       lbc,
       close: stockCloseOf(stock),
       score: x.hotScore,
@@ -1335,29 +1341,35 @@ function buildT1BoardWatch(items) {
       blowCount: 0,
       floatCapYi: capYi,
       sectorCount,
-      sectorHeat: num(x.sector.heat, 0),
-      sectorGates: num(x.sector.gatesPassed, 0),
-      sectorReady: !!x.sector.dataReady,
+      sectorHeat: sector ? num(sector.heat, 0) : null,
+      sectorGates: sector ? num(sector.gatesPassed, 0) : 0,
+      sectorReady: !!(sector && sector.dataReady),
       tradableBoard: true,
       oneWord: false,
-      tags: ['T+1 早封 1–2 板', '0 炸板', `${lbc} 板`],
+      sealKind,
+      tags: ['T+1 弱封转强 1–2 板', sealKind, '0 炸板', `${lbc} 板`],
       why: [
         `${lbc} 板 · 首封 ${sealTimeLabel(stock.firstSeal)} · 0 炸板 · 封单 ${sealRatio}% · 换手 ${turnover}% · 流通 ${capYi} 亿`,
-        `同板块 ${sectorCount} 家涨停 · 热度 ${num(x.sector.heat, 0)} · ${
-          x.sector.dataReady ? '板块三关全过' : `过 ${num(x.sector.gatesPassed, 0)}/3 关`
+        `同板块 ${sectorCount} 家涨停${
+          sector
+            ? ` · 热度 ${num(sector.heat, 0)} · ${
+                sector.dataReady ? '板块三关全过' : `过 ${num(sector.gatesPassed, 0)}/3 关`
+              }`
+            : ' · 无板块归属'
         }`,
-        'T+1 口径：1–2 板、10:30 前首封、0 炸板、封单 ≥0.5%、换手 1.5–10%、流通 10–300 亿、同板块 ≥2 家；只观察，不计推荐胜率。'
+        '弱封转强观察口径：1–2 板、今日可成交、0 炸板、午后封（首封晚于 11:30）或薄封（封单 <0.5%）；每日按首封最晚→封单最薄取前 5；只观察，不计推荐胜率。'
       ],
       risks: [
         lbc === 1 ? '首板尚未建立市场地位，次日只验证一进二' : '二板高度竞争，次日看竞价与回封',
-        x.sector.dataReady ? '' : '板块三关未全过，只按同板家数与热度参考',
-        num(x.seal.minutes, 0) > 30 ? '首封在 10:00 后，主动性弱于早盘板' : ''
+        lateSeal ? '首封在午后，主动性弱，靠次日竞价验证' : '封单偏薄，次日容易低开',
+        sector && sector.dataReady ? '' : '板块三关未全过，只按同板家数与热度参考'
       ].filter(Boolean)
     }
   })
+  return { items: picks, candidates: eligible.length }
 }
 
-function buildHotshotSection(items) {
+function buildHotshotSection(items, cal = null) {
   const list = Array.isArray(items) ? items : []
   const byScore = (a, b) =>
     b.hotScore - a.hotScore ||
@@ -1507,7 +1519,37 @@ function buildHotshotSection(items) {
     if (watch.length >= 3) break
   }
 
-  const t1 = buildT1BoardWatch(list)
+  const t1Watch = buildT1BoardWatch(list)
+  const t1 = t1Watch.items
+  const t1Candidates = t1Watch.candidates
+  const signedPct = (v) => (v == null ? '--' : `${v > 0 ? '+' : ''}${v}%`)
+  const pctText = (v) => (v == null ? '--' : `${v}%`)
+  const trigger = cal && cal.trigger ? cal.trigger : null
+  const laneTop = trigger && trigger.rules ? trigger.rules.weakSealTop5 : null
+  const laneAll = trigger && trigger.rules ? trigger.rules.weakSeal : null
+  const laneOld = trigger && trigger.rules ? trigger.rules.earlySeal12 : null
+  let t1Note
+  if (t1.length === 0) {
+    t1Note =
+      '今天没有同时满足「T+1 弱封转强 1–2 板」口径的票：1–2 板、今日可成交、0 炸板、午后封（首封晚于 11:30）或薄封（封单 <0.5%）；不降条件凑数。'
+  } else {
+    t1Note = `T+1 弱封转强 1–2 板 ${t1.length} 只（候选 ${t1Candidates} 只），按首封最晚→封单最薄取前 5；只观察，不占严格三关名额，不计推荐胜率。`
+  }
+  if (laneTop && laneAll) {
+    t1Note += ` 历史触发带（次日高开 1%–4% 后开盘→收盘）：同口径触发 ${laneAll.triggers} 次，胜率 ${pctText(
+      laneAll.winRate
+    )}、均值 ${signedPct(laneAll.avgRet)}；每日取前 5 后 ${laneTop.triggers} 次，胜率 ${pctText(
+      laneTop.winRate
+    )}、均值 ${signedPct(laneTop.avgRet)}（剔除单日最集中 ${laneTop.topDay || '--'} 后 ${
+      laneTop.exTriggers
+    } 次 ${pctText(laneTop.exWinRate)} / ${signedPct(laneTop.exAvgRet)}）。`
+    if (laneOld) {
+      t1Note += ` 旧早封口径近似 ${laneOld.triggers} 次 ${pctText(laneOld.winRate)} / ${signedPct(
+        laneOld.avgRet
+      )}，已下线。`
+    }
+    t1Note += ' 样本量小、单日集中、排序来自同批样本的事后筛选，只作观察，不是胜率承诺。'
+  }
 
   const todayList = hits.map((x, i) => ({
     rank: i + 1,
@@ -1552,8 +1594,16 @@ function buildHotshotSection(items) {
   const tomorrowReady = ready.map((x) => {
     const plan = hotshotPlanOf(x)
     const capYi = round(num(x.stock.floatCap, 0) / 1e8, 1)
+    const triggerKey = triggerProfileKeyOf(x.stock)
+    const triggerStats = triggerCheckOf(cal, triggerKey)
+    const triggerVeto = !!(triggerStats && triggerStats.veto)
     const risks = Array.from(
       new Set([
+        triggerVeto
+          ? `触发带偏弱：${triggerKey} 历史 1%–4% 高开触发 ${triggerStats.triggers} 次，胜率 ${pctText(
+              triggerStats.winRate
+            )}、开→收 ${signedPct(triggerStats.avgRet)}`
+          : '',
         ...x.risks,
         x.nuclearNext.level !== 'low'
           ? `明日冲 ${x.lbc + 1} 板，防核按钮：${x.nuclearNext.short}`
@@ -1581,6 +1631,9 @@ function buildHotshotSection(items) {
       bucket: plan.bucket,
       bucketLabel: plan.bucketLabel,
       tags: hotshotTagsOf(x),
+      triggerProfile: triggerKey,
+      triggerCheck: triggerStats,
+      triggerVeto,
       sealLabel: sealTimeLabel(x.stock.firstSeal),
       sealRatio: round(x.seal.sealRatio, 2),
       turnover: round(x.stock.turnover, 1),
@@ -1629,10 +1682,8 @@ function buildHotshotSection(items) {
       ready: tomorrowReady,
       watch: tomorrowWatch,
       t1,
-      t1Note:
-        t1.length === 0
-          ? '今天没有同时满足 T+1 早封 1–2 板口径的票：1–2 板、10:30 前首封、0 炸板、封单 ≥0.5%、换手 1.5–10%、流通 10–300 亿、同板块 ≥2 家；不降条件凑数。'
-          : `T+1 早封 1–2 板 ${t1.length} 只，按首封时间优先排序；只做次日观察，不占严格三关名额，不计推荐胜率。`,
+      t1Candidates,
+      t1Note,
       empty: tomorrowReady.length === 0,
       note:
         tomorrowReady.length === 0
@@ -1642,6 +1693,8 @@ function buildHotshotSection(items) {
     notes: [
       '审美分 = 30% 封板 + 18% 板块 + 14% 节点 + 12% 身位 + 8% 市值 + 8% 换手 + 5% 弱转强 + 5% 板块地位；只用于排序，不是胜率。',
       '明日待选只从“三关全过 + 板块龙一”的 1–2 板里取；板块龙头是 3 板或只过 1–2 关时，宁可空仓，不降标准补位。',
+      'T+1 弱封转强 1–2 板只做观察：1–2 板、今日可成交、0 炸板、午后封（首封晚于 11:30）或薄封（封单 <0.5%），每日按首封最晚→封单最薄取前 5；旧“早封 1–2 板”口径在历史触发带里是负期望，已下线。',
+      '触发带体检：按“板位 × 封板形态（一字秒板 / 午后封 / 薄封 / 早封强封 / 其他）”统计次日高开 1%–4% 后的开盘→收盘收益；负期望画像写入风险提示，隔夜三强与准备池直接剔除，不改变晋级榜排序。',
       '20cm / 北交所标的（科创板 688/689、创业板 300/301、北交所 4/8/92）不进入今日命中、明日待选与观察清单；涨停统计仍按全市场。',
       '北京炒家偏好首板套利、板块效应与缩量二板；92科比只做高位龙头或低位首板 / 一进二，避开中位；全能的野人强调龙空龙，不是龙一就空仓。以上来自公开访谈与复盘总结，未验证其宣称胜率。',
       '板块采用行业板块口径，和概念题材不完全等价；打板前必须人工核对催化与同板块是否真的一条主线。',
@@ -1743,6 +1796,9 @@ function buildReviewPlan({ sentiment, gate, pool, sectors, quotesByCode }) {
     const modelProb = activeModel ? round(predictOne(activeModel, calFeatures), 1) : null
     const calBucket = calBucketMap.get(bucketKeyOf(stock, calFeatures)) || null
     const tradableBoard = isTradableBoard(stock)
+    const triggerKey = triggerProfileKeyOf(stock, calFeatures)
+    const triggerStats = triggerCheckOf(cal, triggerKey)
+    const triggerVeto = !!(triggerStats && triggerStats.veto)
     const node = nodeModelOf(stock, sector, s)
     const seal = sealProfileOf(stock)
     const nuclear = nuclearRiskOf({ stock, sector, board: lbc, seal, sameHeight })
@@ -1834,6 +1890,13 @@ function buildReviewPlan({ sentiment, gate, pool, sectors, quotesByCode }) {
     if (stock.weak && stock.weak.label && stock.weak.kind !== 'fresh') {
       why.push(`弱转强：${stock.weak.label}`)
     }
+    if (triggerStats) {
+      why.push(
+        `触发带体检 ${triggerKey}：历史触发 ${triggerStats.triggers} 次，胜率 ${
+          triggerStats.winRate == null ? '--' : triggerStats.winRate + '%'
+        }、开→收 ${triggerStats.avgRet == null ? '--' : (triggerStats.avgRet > 0 ? '+' : '') + triggerStats.avgRet + '%'}（${triggerStats.verdictLabel}）`
+      )
+    }
 
     const risks = []
     if (nuclear.level === 'high') {
@@ -1854,6 +1917,13 @@ function buildReviewPlan({ sentiment, gate, pool, sectors, quotesByCode }) {
     }
     if (!tradableBoard) {
       risks.push('今日一字 / 秒板，普通资金难有买点；晋级估算不等于可成交收益')
+    }
+    if (triggerVeto) {
+      risks.push(
+        `触发带负期望：${triggerKey} 历史 1%–4% 高开触发 ${triggerStats.triggers} 次，胜率 ${
+          triggerStats.winRate == null ? '--' : triggerStats.winRate + '%'
+        }、开→收 ${triggerStats.avgRet == null ? '--' : (triggerStats.avgRet > 0 ? '+' : '') + triggerStats.avgRet + '%'}（${triggerStats.days} 日）`
+      )
     }
     if (sector && !sector.dataReady) {
       risks.push(`板块「${sector.name}」未过三关，晋级缺少板块共振`)
@@ -1889,7 +1959,8 @@ function buildReviewPlan({ sentiment, gate, pool, sectors, quotesByCode }) {
           : '',
       seal.late ? `首封 ${sealTimeLabel(stock.firstSeal)}` : '',
       sector && num(sector.gatesPassed, 0) < 1 ? '板块 0 关' : '',
-      seal.thin ? '封单薄' : ''
+      seal.thin ? '封单薄' : '',
+      triggerVeto ? '触发带负期望' : ''
     ]
       .filter(Boolean)
       .slice(0, 3)
@@ -1943,6 +2014,9 @@ function buildReviewPlan({ sentiment, gate, pool, sectors, quotesByCode }) {
       calibrationUsed,
       calBucket,
       tradableBoard,
+      triggerKey,
+      triggerStats,
+      triggerVeto,
       promoProb,
       promoQuality,
       heightCrowd,
@@ -2336,6 +2410,9 @@ function buildReviewPlan({ sentiment, gate, pool, sectors, quotesByCode }) {
         .map((x) => `${x.stock.name}（${x.riskShort}${x.midTrap ? ' / 中位断层' : ''}）`)
         .join('、')
     : '3 板断档'
+  const trigCal = cal && cal.trigger && cal.trigger.sampleRows ? cal.trigger : null
+  const pctOrDash = (v) => (v == null ? '--' : `${v}%`)
+  const sgnOrDash = (v) => (v == null ? '--' : `${v > 0 ? '+' : ''}${v}%`)
   const review = [
     `情绪：涨停 ${num(s.limitUp, 0)} 家，炸板率 ${blowRate}%，昨日涨停溢价 ${
       premiumAvg == null ? '待更新' : round(premiumAvg, 2) + '%'
@@ -2371,6 +2448,19 @@ function buildReviewPlan({ sentiment, gate, pool, sectors, quotesByCode }) {
           calMetrics.baselineBrier
         }。模型权重 ${calWeight}${calContModel ? `；2 板+ 专属模型权重 ${calContWeight}` : ''}，只校准排序，不是胜率。`
       : '校准：历史样本不足或未通过走样本外检验，晋级估算仍只用规则口径。',
+    ...(trigCal
+      ? [
+          `触发带：高开 1%–4% 后按开盘→收盘统计，全样本触发 ${trigCal.all.triggers} 次，胜率 ${pctOrDash(
+            trigCal.all.winRate
+          )}、均值 ${sgnOrDash(trigCal.all.avgRet)}；1–2 板弱封每日 Top5 触发 ${
+            trigCal.rules.weakSealTop5.triggers
+          } 次，胜率 ${pctOrDash(trigCal.rules.weakSealTop5.winRate)}、均值 ${sgnOrDash(
+            trigCal.rules.weakSealTop5.avgRet
+          )}；旧早封口径近似触发 ${trigCal.rules.earlySeal12.triggers} 次，胜率 ${pctOrDash(
+            trigCal.rules.earlySeal12.winRate
+          )}、均值 ${sgnOrDash(trigCal.rules.earlySeal12.avgRet)}，已下线并改为弱封转强观察。`
+        ]
+      : []),
     '口径：涨停家数与高度统计为全市场；推荐、晋级榜、龙头与明日待选剔除科创板 688/689、创业板 300/301 的 20cm 与北交所 4/8/92 的 30cm。'
   ]
 
@@ -2382,7 +2472,7 @@ function buildReviewPlan({ sentiment, gate, pool, sectors, quotesByCode }) {
     action,
     leader,
     promotionRank: qualified.map((x) => planItemOf(x, x.rank)),
-    hotshot: buildHotshotSection(recommendable),
+    hotshot: buildHotshotSection(recommendable, cal),
     heightWatch: heightWatch.map((x) => planItemOf(x, null)),
     oneWordWatch,
     nuclearWatch,
@@ -2425,6 +2515,13 @@ function buildReviewPlan({ sentiment, gate, pool, sectors, quotesByCode }) {
             calMetrics.continuation ? calMetrics.continuation.samples : '--'
           } 只；若只对首板有效、对连板无效，权重会自动归零。样本仍薄，风格切换会失效。`
         : '历史涨停池只能回溯约 15 个交易日；样本不足时明确不启用校准，不用“模型”包装规则。',
+      ...(trigCal
+        ? [
+            `触发带体检样本 ${trigCal.sampleRows} 行 / ${trigCal.days} 个交易日（${
+              trigCal.fromDate || '--'
+            }–${trigCal.toDate || '--'}）：按“板位 × 封板形态”画像统计 1%–4% 高开后的开→收；负期望画像只写入风险提示并移出隔夜三强与准备池，不改变晋级榜排序。同批样本事后统计，不是胜率承诺。`
+          ]
+        : []),
       contTotal < 10
         ? `今日连板晋级实测样本仅 ${contTotal} 只（${contPromoted}/${contTotal}），平滑后 ${contBase}% 主要受先验约束；小样本不能外推为明日真实胜率。`
         : `今日连板晋级实测 ${contPromoted}/${contTotal}（${contBase}%），已做先验平滑，仍需明日竞价与板块共振验证。`,
@@ -4322,9 +4419,48 @@ function tailRejectGroup(reason) {
   return reason
 }
 
+/* 尾盘超预期的台账体检：只读已有审计缓存；样本少、方向偏弱时给明确警示 */
+function tailLedgerCaution() {
+  try {
+    const audit = peekRecAuditCache()
+    const tail = audit && audit.tail ? audit.tail : null
+    const sum = tail && tail.summary ? tail.summary : null
+    if (!sum || num(sum.evaluated, 0) < 5) return null
+    const pct = (v) => (v == null ? '--' : `${v}%`)
+    const sgn = (v) => (v == null ? '--' : `${v > 0 ? '+' : ''}${v}%`)
+    const weak =
+      num(sum.closeWinRate, 0) < 45 ||
+      num(sum.avgCloseRet, 0) < 0 ||
+      (num(sum.triggered, 0) >= 3 &&
+        (num(sum.winRate, 0) < 45 || num(sum.avgRet, 0) < 0))
+    const text =
+      (tail && tail.warning) ||
+      (weak
+        ? `尾盘台账偏弱：已核对 ${sum.evaluated} 只，次日收涨率 ${pct(
+            sum.closeWinRate
+          )}、平均收盘溢价 ${sgn(sum.avgCloseRet)}；触发 ${sum.triggered} 次胜率 ${pct(
+            sum.winRate
+          )}、开→收均值 ${sgn(sum.avgRet)}。只作观察，不挂单。`
+        : '')
+    return {
+      evaluated: sum.evaluated,
+      closeWinRate: sum.closeWinRate,
+      avgCloseRet: sum.avgCloseRet,
+      triggered: sum.triggered,
+      winRate: sum.winRate,
+      avgRet: sum.avgRet,
+      weak,
+      text
+    }
+  } catch (err) {
+    return null
+  }
+}
+
 function tailBoardFromSnapshot(tradeDate, market) {
   const clock = tailTimeState(market)
   const snap = readTailSnapshot(tradeDate)
+  const ledger = tailLedgerCaution()
   const base = {
     key: 'tail',
     label: '尾盘超预期',
@@ -4337,6 +4473,7 @@ function tailBoardFromSnapshot(tradeDate, market) {
     updatedAt: new Date().toISOString(),
     note: clock.note,
     reason: clock.note,
+    ledger,
     universe: 0,
     items: [],
     counts: [],
@@ -4369,9 +4506,10 @@ function tailBoardFromSnapshot(tradeDate, market) {
     status: clock.key === 'live' ? 'live' : 'closed',
     statusLabel: clock.key === 'live' ? '尾盘计算中' : '收盘留痕',
     reason:
-      clock.key === 'live'
+      (clock.key === 'live'
         ? '这是正在计算的尾盘超预期；收盘后以最后一份留痕为准。'
-        : '这是收盘前最后一次尾盘留痕，只作明日观察；不是隔夜三强，也不是买入指令。',
+        : '这是收盘前最后一次尾盘留痕，只作明日观察；不是隔夜三强，也不是买入指令。') +
+      (ledger && ledger.weak ? ` ${ledger.text}` : ''),
     universe: snap.universe || 0,
     items,
     counts: snap.counts || [],
@@ -4408,6 +4546,7 @@ function readTailSnapshot(tradeDate) {
 function buildTailBoard(strong, { market, stage, tradeDate, now }) {
   const stamp = now || beijingNow()
   const clock = tailTimeState(market, stage)
+  const ledger = tailLedgerCaution()
   const base = {
     key: 'tail',
     label: '尾盘超预期',
@@ -4418,6 +4557,7 @@ function buildTailBoard(strong, { market, stage, tradeDate, now }) {
     status: clock.key,
     statusLabel: clock.label,
     note: clock.note,
+    ledger,
     updatedAt: new Date().toISOString(),
     updatedTime: hhmm(stamp),
     universe: 0,
@@ -4528,6 +4668,7 @@ function buildTailBoard(strong, { market, stage, tradeDate, now }) {
             : `今日 ${x.sectorTodayCount == null ? '--' : x.sectorTodayCount} 家涨停，板块证据有限`)
 
       const risks = [
+        ...(base.ledger && base.ledger.weak ? [base.ledger.text] : []),
         '今日没有涨停，尾盘强不等于明天必高开；竞价不及预期直接放弃。',
         '中低位预期差靠板块补涨，同板块涨停核心次日低开就放弃。',
         '尾盘拉升可能是资金做次日溢价，次日低开兑现的风险更高。',
@@ -4603,8 +4744,11 @@ function buildTailBoard(strong, { market, stage, tradeDate, now }) {
     status: items.length ? 'ready' : 'empty',
     statusLabel: items.length ? '尾盘超预期' : '尾盘不凑数',
     reason: items.length
-      ? `${items.length} 只中低位未涨停收强：涨幅 ${TAIL_MIN_PCT}%–${TAIL_MAX_PCT}%、距涨停 ≥${TAIL_MIN_GAP} 点、板块有涨停核心；只作明日超预期观察。`
-      : `14:30 后扫描 ${list.length} 只中低位活跃股，没有同时满足“未涨停、涨幅 ${TAIL_MIN_PCT}%–${TAIL_MAX_PCT}%、距涨停 ≥${TAIL_MIN_GAP} 点、收盘位置 ≥${TAIL_MIN_CLOSE_STRENGTH}、成交 ≥5000 万、换手 ≤${TAIL_MAX_TURNOVER}%、板块有涨停核心”的票；不补位。`,
+      ? `${items.length} 只中低位未涨停收强：涨幅 ${TAIL_MIN_PCT}%–${TAIL_MAX_PCT}%、距涨停 ≥${TAIL_MIN_GAP} 点、板块有涨停核心；只作明日超预期观察。${
+          base.ledger && base.ledger.weak ? ` ${base.ledger.text}` : ''
+        }`
+      : `14:30 后扫描 ${list.length} 只中低位活跃股，没有同时满足“未涨停、涨幅 ${TAIL_MIN_PCT}%–${TAIL_MAX_PCT}%、距涨停 ≥${TAIL_MIN_GAP} 点、收盘位置 ≥${TAIL_MIN_CLOSE_STRENGTH}、成交 ≥5000 万、换手 ≤${TAIL_MAX_TURNOVER}%、板块有涨停核心”的票；不补位。` +
+        (base.ledger && base.ledger.weak ? ` ${base.ledger.text}` : ''),
     universe: list.length,
     eligible: eligible.length,
     items,
@@ -5720,6 +5864,7 @@ function overnightFirstSeenOf(tradeDate, lane, code, now) {
 
 function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
   const OVERNIGHT_TOP_N = 3
+  const cal = peekPromotionCalibration()
   const market = marketStatus(now)
   const mode = overnightMode(market)
   const phaseKey = dashboard.sentiment ? dashboard.sentiment.phaseKey : null
@@ -5814,6 +5959,19 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
     const sectorReady = !!(sectorObj && sectorObj.dataReady)
     /* 今日一字 / 秒板明天大概率高开，隔夜单很难按舒服区间成交；留作观察，不进三强 */
     const tradableBoard = isTradableBoard(stock)
+    /* 触发带体检：按“板位 × 封板形态”查历史 1%–4% 高开后的开→收，负期望不进三强 / 准备池 */
+    const triggerProfile = triggerProfileKeyOf(stock)
+    const triggerStats = triggerCheckOf(cal, triggerProfile)
+    const triggerVeto = !!(triggerStats && triggerStats.veto)
+    const triggerLine = triggerStats
+      ? `触发带体检 ${triggerProfile}：历史触发 ${triggerStats.triggers} 次，胜率 ${
+          triggerStats.winRate == null ? '--' : triggerStats.winRate + '%'
+        }、开→收 ${
+          triggerStats.avgRet == null
+            ? '--'
+            : (triggerStats.avgRet > 0 ? '+' : '') + triggerStats.avgRet + '%'
+        }（${triggerStats.verdictLabel}）`
+      : ''
     const acceptable =
       sectorReady &&
       gene.fit.score >= 55 &&
@@ -5834,6 +5992,7 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
     if (stock.lbc >= 4) tags.push('高位加速')
     if (stock.blowCount > 0) tags.push('炸板瑕疵')
     if (!tradableBoard) tags.push('今日一字 / 秒板')
+    if (triggerVeto) tags.push('触发带负期望')
     tags.push(core.label)
     if (node.tone === 'risk') tags.push('节点风险')
     if (core.strongSeal) tags.push('强封核心')
@@ -5875,6 +6034,7 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
           : []),
         ...(gene.why || []),
         `隔夜评分 ${overnightScore}：基础 ${baseScore} / 基因 ${gene.score} / 板块热度 ${heat}`,
+        ...(triggerLine ? [triggerLine] : []),
         ...(acceptable ? ['三关 + 画像 + 情绪条件同时满足，进入严格候选'] : [])
       ])
     )
@@ -5886,6 +6046,7 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
         ...(tradableBoard
           ? []
           : ['今日一字 / 秒板，次日只能等竞价换手；不给舒服区间就不进隔夜三强']),
+        ...(triggerVeto ? [`触发带负期望，不进隔夜三强与准备池：${triggerLine}`] : []),
         ...(stock.lbc >= 5 ? ['高位连板，分歧波动放大'] : []),
         ...(core.mid ? ['容量中军，短线弹性弱于小盘核心'] : []),
         ...(core.label === '高位分歧' ? ['高位分歧，次日只观察不接力'] : []),
@@ -5935,6 +6096,9 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
       sectorHeat: heat,
       dataReady: sectorReady,
       tradableBoard,
+      triggerProfile,
+      triggerCheck: triggerStats,
+      triggerVeto,
       observation: !acceptable,
       acceptable,
       weak: stock.weak || gene.weak || null,
@@ -5975,10 +6139,10 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
     return { ...item, recommendAt: seen.at, recommendTime: seen.time }
   }
 
-  /* 盘后复盘口径：只留硬条件通过且今日可成交的最强 3 只，按隔夜分排序；
-   * 今日一字 / 秒板不进三强，避免再出现“推了但买不到”。 */
+  /* 盘后复盘口径：只留硬条件通过、今日可成交且触发带不是负期望的最强 3 只，按隔夜分排序；
+   * 今日一字 / 秒板不进三强，避免再出现“推了但买不到”；负期望画像不进三强与准备池。 */
   const recommendations = allItems
-    .filter((x) => x.acceptable && x.tradableBoard)
+    .filter((x) => x.acceptable && x.tradableBoard && !x.triggerVeto)
     .sort(
       (a, b) =>
         b.score - a.score ||
@@ -5988,23 +6152,49 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
     .slice(0, OVERNIGHT_TOP_N)
     .map(stamped('rec'))
   const preparation = allItems
-    .filter((x) => x.prepScore >= 40)
+    .filter((x) => x.prepScore >= 40 && x.tradableBoard && !x.triggerVeto)
     .slice(0, 5)
     .map((x, i) => ({ ...x, rank: i + 1 }))
     .map(stamped('prep'))
   const watchlist = allItems
-    .filter((x) => !x.acceptable && !preparation.some((p) => p.code === x.code))
+    .filter(
+      (x) =>
+        (!x.acceptable || !x.tradableBoard || x.triggerVeto) &&
+        !preparation.some((p) => p.code === x.code)
+    )
     .slice(0, 8)
     .map((x, i) => ({ ...x, rank: i + 1 }))
     .map(stamped('watch'))
-  /* T+1 早封 1–2 板：独立观察口径，不占严格三强名额；台账单独验证 */
-  const t1Watch =
+  const triggerVetoed = allItems
+    .filter((x) => x.triggerVeto)
+    .sort((a, b) => b.prepScore - a.prepScore)
+    .slice(0, 5)
+    .map((x) => ({
+      code: x.code,
+      name: x.name,
+      lbc: x.lbc,
+      sector: x.sector,
+      profile: x.triggerProfile,
+      triggers: x.triggerCheck ? x.triggerCheck.triggers : null,
+      winRate: x.triggerCheck ? x.triggerCheck.winRate : null,
+      avgRet: x.triggerCheck ? x.triggerCheck.avgRet : null
+    }))
+  /* T+1 弱封转强 1–2 板：独立观察口径，不占严格三强名额；台账单独验证 */
+  const t1Tomorrow =
     (dashboard.review &&
       dashboard.review.plan &&
       dashboard.review.plan.hotshot &&
-      dashboard.review.plan.hotshot.tomorrow &&
-      dashboard.review.plan.hotshot.tomorrow.t1) ||
-    []
+      dashboard.review.plan.hotshot.tomorrow) ||
+    null
+  const t1Watch = (t1Tomorrow && t1Tomorrow.t1) || []
+  const t1Candidates = t1Tomorrow ? num(t1Tomorrow.t1Candidates, t1Watch.length) : t1Watch.length
+  let t1Note = (t1Tomorrow && t1Tomorrow.t1Note) || ''
+  if (!t1Note) {
+    t1Note =
+      t1Watch.length === 0
+        ? '今天没有同时满足「T+1 弱封转强 1–2 板」口径的票：1–2 板、今日可成交、0 炸板、午后封（首封晚于 11:30）或薄封（封单 <0.5%）；不降条件凑数。'
+        : `T+1 弱封转强 1–2 板 ${t1Watch.length} 只（候选 ${t1Candidates} 只），按首封最晚→封单最薄取前 5；只观察，不占严格三关名额，不计推荐胜率。`
+  }
 
   const watchSectors = sectors
     .filter((s) => !s.dataReady)
@@ -6018,6 +6208,24 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
       prevCount: s.prevCount
     }))
 
+  const overnightTrig = cal && cal.trigger && cal.trigger.sampleRows ? cal.trigger : null
+  const oPct = (v) => (v == null ? '--' : `${v}%`)
+  const oSgn = (v) => (v == null ? '--' : `${v > 0 ? '+' : ''}${v}%`)
+  const laneRule = overnightTrig
+    ? `历史触发带同口径 ${overnightTrig.rules.weakSealTop5.triggers} 次、胜率 ${oPct(
+        overnightTrig.rules.weakSealTop5.winRate
+      )}、开→收均值 ${oSgn(overnightTrig.rules.weakSealTop5.avgRet)}（剔除单日最集中 ${
+        overnightTrig.rules.weakSealTop5.topDay || '--'
+      } 后 ${overnightTrig.rules.weakSealTop5.exTriggers} 次 ${oPct(
+        overnightTrig.rules.weakSealTop5.exWinRate
+      )} / ${oSgn(overnightTrig.rules.weakSealTop5.exAvgRet)}）；`
+    : ''
+  const oldRule = overnightTrig
+    ? `旧早封口径近似 ${overnightTrig.rules.earlySeal12.triggers} 次、胜率 ${oPct(
+        overnightTrig.rules.earlySeal12.winRate
+      )}、开→收均值 ${oSgn(overnightTrig.rules.earlySeal12.avgRet)}，已下线。`
+    : '旧早封口径已下线。'
+
   const rules = [
     '只在三关通过 + 情绪修复/主升时制定隔夜计划；冰点、退潮、混沌都不挂。',
     '资金承接按四项证据核对：主力两日净流入、量能、封单、溢价/晋级；不是只看一条资金线。',
@@ -6026,8 +6234,18 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
     '弱转强优先：跌停反包 / 炸板回封 / 烂板转强 > 连板晋级 > 新晋首板。',
     '只做板块核心，不做杂毛补涨；没有催化核验的标的不进入计划。',
     '盘后只留最强 3 只，按隔夜分排序；严格候选不足 3 只就空着，不用弱票凑数。',
-    '今日一字 / 秒板不进隔夜三强：次日只能看竞价换手，不给舒服区间就不挂。',
-    'T+1 早封 1–2 板只用公开 T1 选股口径做观察：1–2 板、10:30 前首封、0 炸板、封单 ≥0.5%、换手 1.5–10%、流通 10–300 亿、同板块 ≥2 家；不占三强名额，不计推荐胜率。',
+    '今日一字 / 秒板不进隔夜三强，也不进准备池：次日只能看竞价换手，不给舒服区间就不挂。',
+    `触发带体检：隔夜画像（板位 × 封板形态）在次日高开 1%–4% 的触发带里若为负期望（触发 ≥8 次且开→收均值 ≤0 或胜率 <45%），不进三强与准备池，只留观察。${
+      overnightTrig
+        ? `当前样本 ${overnightTrig.sampleRows} 行 / ${overnightTrig.days} 日；负期望画像：${
+            overnightTrig.profiles
+              .filter((p) => p.veto)
+              .map((p) => p.key)
+              .join('、') || '无'
+          }。`
+        : ''
+    }`,
+    `T+1 弱封转强 1–2 板只做观察：1–2 板、今日可成交、0 炸板、午后封（首封晚于 11:30）或薄封（封单 <0.5%），每日按首封最晚→封单最薄取前 5；${laneRule}${oldRule}不占三强名额，不计推荐胜率。`,
     '剔除科创板 688/689、创业板 300/301 的 20cm 与北交所 4/8/92 的 30cm；它们不进入隔夜推荐与准备池，避免和 10cm 打板纪律混用。',
     '竞价高开 1%–4% 才执行；高开超过 6% 放弃，低开超过 -2% 放弃。',
     '单票 ≤ 10%，隔夜总仓 ≤ 30%；次日竞价不及预期先撤单，不摊低成本。',
@@ -6055,7 +6273,10 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
     recommendations,
     preparation,
     watchlist,
+    triggerVetoed,
     t1Watch,
+    t1Candidates,
+    t1Note,
     watchSectors,
     rules,
     profile: profileSummary(profile),
@@ -6063,8 +6284,13 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
     notes: [
       mode.note,
       '“隔夜单”是高风险计划：本页只提供条件与纪律，不保证成交价，也不保证次日溢价。',
-      '准备池按节点、情绪适配、连板高度、流通市值、弱转强、封板质量与历史画像综合排序；未满足三关 + 情绪 + 画像 + 节点的，只进观察池。',
+      '准备池按节点、情绪适配、连板高度、流通市值、弱转强、封板质量与历史画像综合排序，并剔除今日一字 / 秒板与触发带负期望画像；未满足三关 + 情绪 + 画像 + 节点的，只进观察池。',
       '20cm（科创板 688/689、创业板 300/301）与北交所 4/8/92 的 30cm 已从推荐、准备池与观察池剔除；涨停统计和复盘事实仍保留。',
+      ...(overnightTrig
+        ? [
+            `触发带体检样本 ${overnightTrig.sampleRows} 行 / ${overnightTrig.days} 个交易日：按“板位 × 封板形态”统计次日高开 1%–4% 后的开盘→收盘；负期望画像（触发 ≥8 次且均值 ≤0 或胜率 <45%）不进隔夜三强与准备池。小样本 + 单日集中，不是胜率承诺。`
+          ]
+        : []),
       '节点票模型参考公开的情绪周期、空间板、弱转强、中小流通盘与连板晋级思路；没有可验证的高胜率开源短线项目，分数是过滤器不是胜率。',
       '历史画像来自样本统计，不是准确率；样本外失效、风格切换都可能导致亏损。'
     ],

@@ -21,6 +21,27 @@ const overnightShown = computed(() =>
   overnightRecs.value.length ? overnightRecs.value : overnightPrep.value
 )
 const overnightStrict = computed(() => overnightRecs.value.length > 0)
+const overnightVetoed = computed(
+  () => (overnight.value && overnight.value.triggerVetoed) || []
+)
+const overnightVetoText = computed(() =>
+  overnightVetoed.value
+    .map((v) => {
+      const wr = v.winRate == null ? '--' : `${v.winRate}%`
+      const ret = v.avgRet == null ? '--' : `${v.avgRet > 0 ? '+' : ''}${v.avgRet}%`
+      return `${v.name}（${v.profile} · 触发 ${v.triggers} 次 · 胜率 ${wr} · 开→收 ${ret}）`
+    })
+    .join('、')
+)
+
+function triggerChipClass(item) {
+  if (item && item.triggerVeto) return 'chip--red'
+  const v = item && item.triggerCheck && item.triggerCheck.verdict
+  if (v === 'positive') return 'chip--green'
+  if (v === 'negative') return 'chip--red'
+  if (v === 'thin') return 'chip--warn'
+  return 'chip--dim'
+}
 const overnightTimeLabel = computed(() => {
   const key = overnight.value && overnight.value.mode ? overnight.value.mode.key : ''
   if (key === 'final') return '推荐'
@@ -150,6 +171,9 @@ const rankedThemes = computed(() =>
         <p v-if="!overnightStrict && overnightPrep.length" class="overnight-caution">
           今日没有同时满足三关、情绪、画像与封板质量的严格候选。以下为准备池最强 2 板以上连板核心，只观察、不挂单；点「隔夜计划」看完整条件与风险。
         </p>
+        <p v-if="overnightVetoed.length" class="overnight-caution">
+          触发带负期望已移出三强 / 准备池：{{ overnightVetoText }}。今日一字 / 秒板同样不进三强与准备池。
+        </p>
 
         <div v-if="overnightShown.length" class="overnight-list">
           <div
@@ -190,6 +214,11 @@ const rankedThemes = computed(() =>
                 class="chip"
                 :class="item.nodeTone === 'hot' ? 'chip--red' : item.nodeTone === 'risk' ? 'chip--warn' : 'chip--dim'"
               >{{ item.nodeLabel }} {{ item.nodeScore }}</span>
+              <span
+                v-if="item.triggerCheck"
+                class="chip"
+                :class="triggerChipClass(item)"
+              >{{ item.triggerProfile }} · {{ item.triggerCheck.verdictLabel }}</span>
             </div>
             <div class="or-price">
               <span>收盘 <b class="mono">{{ item.close == null ? '--' : item.close }}</b></span>
@@ -220,7 +249,7 @@ const rankedThemes = computed(() =>
 
         <div class="overnight-foot">
           严格候选 = 三关通过 + 情绪修复/主升 + 画像 ≥55 + 隔夜评分 ≥65 + 2–5 板 + 昨日无炸板 + 节点 ≥50。
-          准备池只收 2 板以上：基因 30% / 基础 14% / 热度 10% / 弱转强 8% / 情绪 10% / 节点 12% / 连板高度 10% / 流通市值 6%，
+          今日一字 / 秒板与触发带负期望画像不进三强与准备池。准备池只收 2 板以上：基因 30% / 基础 14% / 热度 10% / 弱转强 8% / 情绪 10% / 节点 12% / 连板高度 10% / 流通市值 6%，
           再扣炸板、过热换手、容量中军与薄封；节点与情绪是排序因子，不是胜率保证。
         </div>
       </div>

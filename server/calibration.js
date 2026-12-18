@@ -17,8 +17,8 @@
 
 const fs = require('fs')
 const path = require('path')
-const { getPool, getLatestTradingPool, getPrevTradingPool } = require('./eastmoney')
-const { clamp, round, num, dateStamp, is20cmCode } = require('./util')
+const { getPool, getLatestTradingPool, getPrevTradingPool, tencentKline } = require('./eastmoney')
+const { clamp, round, num, dateStamp, is20cmCode, beijingNow, hhmm } = require('./util')
 
 const CALIBRATION_FILE = path.join(__dirname, '..', '.cache', 'promotion-calibration.json')
 const CALIBRATION_VERSION = 1
@@ -26,6 +26,10 @@ const CALIBRATION_TTL = 1000 * 60 * 60 * 6
 const CALIBRATION_DAYS = 24
 const CALIBRATION_MAX_DAYS = 120
 const CALIBRATION_MAX_SAMPLES = 12000
+const TRIGGER_KLINE_FILE = path.join(__dirname, '..', '.cache', 'trigger-kline.json')
+const TRIGGER_KLINE_VERSION = 1
+const TRIGGER_KLINE_LIMIT = 160
+const TRIGGER_FETCH_CONCURRENCY = 8
 
 const FEATURE_DEFS = [
   { key: 'isFirst', label: '首板', note: '首板与连板分开，首板→二板单独定价' },
@@ -567,6 +571,434 @@ async function fetchPools(days) {
   return pools
 }
 
+/* ------------------------------------------------------------------ *
+ * 触发带体检：复盘 / 隔夜推出来的票，只有次日竞价高开 1%–4% 才触发
+ * - 数据：rawSamples（价量特征）+ 腾讯日线（今收 / 次日开收），本地缓存增量更新
+ * - 口径：gap=(次日开盘−今收)/今收；收益用次日开盘→收盘，不假设能卖在最高
+ * - 画像：板位（首板 / 2板 / 3板+）× 封板形态（一字秒板 / 午后封 / 薄封 / 早封强封 / 其他）
+ * - 负期望画像（触发 ≥8 次且开→收均值 ≤0 或胜率 <45%）只用于降权 / 移出隔夜三强与准备池
+ * - 这是同批样本的事后统计，不是走样本外模型，不能当胜率承诺
+ * ------------------------------------------------------------------ */
+
+const TRIGGER_BOARDS = ['首板', '2板', '3板+']
+const TRIGGER_SEALS = ['一字秒板', '午后封', '薄封', '早封强封', '其他']
+
+let triggerKlineCache = null
+
+function loadTriggerKlineCache() {
+  if (triggerKlineCache) return triggerKlineCache
+  try {
+    const data = JSON.parse(fs.readFileSync(TRIGGER_KLINE_FILE, 'utf8'))
+    if (
+      data &&
+      data.version === TRIGGER_KLINE_VERSION &&
+      data.codes &&
+      typeof data.codes === 'object'
+    ) {
+      triggerKlineCache = data
+      return triggerKlineCache
+    }
+  } catch (err) {
+    /* 首次没有 K 线缓存，按需补齐 */
+  }
+  triggerKlineCache = { version: TRIGGER_KLINE_VERSION, updatedAt: null, codes: {} }
+  return triggerKlineCache
+}
+
+function saveTriggerKlineCache() {
+  if (!triggerKlineCache) return
+  try {
+    fs.mkdirSync(path.dirname(TRIGGER_KLINE_FILE), { recursive: true })
+    fs.writeFileSync(TRIGGER_KLINE_FILE, JSON.stringify(triggerKlineCache), 'utf8')
+  } catch (err) {
+    /* 缓存写入失败不影响本次统计 */
+  }
+}
+
+/* 最近一个“已收盘”的交易日（按工作日近似；节假日只会多刷一次，不会污染样本） */
+function lastCompletedStamp(now, final) {
+  const d = new Date(now.getTime())
+  const wd = d.getDay()
+  if (final && wd >= 1 && wd <= 5) return dateStamp(d)
+  d.setDate(d.getDate() - 1)
+  while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() - 1)
+  return dateStamp(d)
+}
+
+async function refreshTriggerKlines(rawRows, now) {
+  const cache = loadTriggerKlineCache()
+  const todayStr = dateStamp(now)
+  const final = hhmm(now) >= '15:02'
+  const lastDone = lastCompletedStamp(now, final)
+  const need = new Set()
+  for (const r of rawRows) {
+    if (!r || !r.code || !r.date) continue
+    /* 今收是样本日当天；样本日还没收盘或就是最后一根 K 线时，次日开收还没定稿 */
+    if (r.date >= lastDone) continue
+    const entry = cache.codes[r.code]
+    if (!entry || !Array.isArray(entry.bars) || !entry.bars.length) {
+      need.add(r.code)
+      continue
+    }
+    const bars = entry.bars
+    if (bars[bars.length - 1].date <= r.date) {
+      need.add(r.code)
+      continue
+    }
+    if (!bars.some((b) => b.date === r.date)) need.add(r.code)
+  }
+  const list = Array.from(need)
+  if (!list.length) return { fetched: 0, failed: 0, needed: 0 }
+  let fetched = 0
+  let failed = 0
+  let cursor = 0
+  const worker = async () => {
+    while (cursor < list.length) {
+      const code = list[cursor++]
+      try {
+        const secid = (/^6/.test(code) ? '1.' : '0.') + code
+        const raw = await tencentKline(secid, TRIGGER_KLINE_LIMIT)
+        if (Array.isArray(raw) && raw.length) {
+          const bars = raw
+            .map((b) => ({
+              date: String((b && b.date) || ''),
+              open: num(b && b.open, null),
+              close: num(b && b.close, null),
+              high: num(b && b.high, null),
+              low: num(b && b.low, null)
+            }))
+            .filter((b) => /^\d{8}$/.test(b.date) && b.open > 0 && b.close > 0)
+            /* 盘中拉到的当日 K 线还不是定稿收盘价，先丢掉，收盘后再取 */
+            .filter((b) => b.date <= todayStr && (b.date < todayStr || final))
+          if (bars.length) {
+            cache.codes[code] = { at: Date.now(), bars }
+            fetched++
+          } else {
+            failed++
+          }
+        } else {
+          failed++
+        }
+      } catch (err) {
+        failed++
+      }
+    }
+  }
+  const workers = []
+  for (let i = 0; i < Math.min(TRIGGER_FETCH_CONCURRENCY, list.length); i++) workers.push(worker())
+  await Promise.all(workers)
+  if (fetched > 0) {
+    cache.updatedAt = new Date().toISOString()
+    saveTriggerKlineCache()
+  }
+  return { fetched, failed, needed: list.length }
+}
+
+/* 画像口径与样本研究一致：先看能不能买到（一字 / 秒板），再看首封时间与封单厚度 */
+function triggerProfileKeyOf(stock, features = null) {
+  if (!stock) return null
+  const lbc = Math.max(1, num(stock.lbc, 1))
+  const board = lbc <= 1 ? '首板' : lbc === 2 ? '2板' : '3板+'
+  if (!isTradableBoard(stock)) return `${board}|一字秒板`
+  let early = null
+  let seal = null
+  if (features) {
+    early = num(features.earlySealNorm, 0)
+    seal = num(features.sealRatioNorm, 0)
+  } else {
+    const minutes = sealMinutesFromOpen(stock.firstSeal)
+    early = clamp(1 - minutes / 240, 0, 1)
+    const floatCap = num(stock.floatCap, 0)
+    const sealFund = num(stock.sealFund, 0)
+    let ratioPct = num(stock.sealRatio, 0)
+    if (floatCap > 0 && sealFund > 0) ratioPct = (sealFund / floatCap) * 100
+    seal = clamp(ratioPct / 5, 0, 1)
+  }
+  if (early < 0.5) return `${board}|午后封`
+  if (seal < 0.1) return `${board}|薄封`
+  if (early >= 0.875 && seal >= 0.2) return `${board}|早封强封`
+  return `${board}|其他`
+}
+
+function triggerRowProfileOf(r) {
+  const lbc = Math.max(1, num(r && r.lbc, 1))
+  const board = lbc <= 1 ? '首板' : lbc === 2 ? '2板' : '3板+'
+  const oneWord = r && r.oneWord != null ? !!r.oneWord : !(r && r.tradable)
+  if (oneWord) return `${board}|一字秒板`
+  const f = (r && r.features) || {}
+  const early = num(f.earlySealNorm, 0)
+  const seal = num(f.sealRatioNorm, 0)
+  if (early < 0.5) return `${board}|午后封`
+  if (seal < 0.1) return `${board}|薄封`
+  if (early >= 0.875 && seal >= 0.2) return `${board}|早封强封`
+  return `${board}|其他`
+}
+
+function buildTriggerRows(rawRows, cache, now) {
+  const todayStr = dateStamp(now)
+  const final = hhmm(now) >= '15:02'
+  const rows = []
+  let missing = 0
+  for (const r of rawRows) {
+    if (!r || !r.code || !r.date) continue
+    const entry = cache.codes[r.code]
+    if (!entry || !Array.isArray(entry.bars) || entry.bars.length < 2) {
+      missing++
+      continue
+    }
+    const bars = entry.bars
+    let idx = -1
+    for (let i = bars.length - 1; i >= 0; i--) {
+      if (bars[i].date === r.date) {
+        idx = i
+        break
+      }
+    }
+    if (idx < 0 || idx + 1 >= bars.length) {
+      missing++
+      continue
+    }
+    const day = bars[idx]
+    const next = bars[idx + 1]
+    if (!(day.close > 0) || !(next.open > 0) || !(next.close > 0)) {
+      missing++
+      continue
+    }
+    if (next.date > todayStr) {
+      missing++
+      continue
+    }
+    if (next.date === todayStr && !final) {
+      missing++
+      continue
+    }
+    const gap = round(((next.open - day.close) / day.close) * 100, 2)
+    const dayRet = round(((next.close - next.open) / next.open) * 100, 2)
+    const closeRet = round(((next.close - day.close) / day.close) * 100, 2)
+    rows.push({
+      date: r.date,
+      nextDate: next.date,
+      code: r.code,
+      name: r.name || '',
+      lbc: Math.max(1, num(r.lbc, 1)),
+      tradable: r.tradable != null ? !!r.tradable : !r.oneWord,
+      oneWord: r.oneWord != null ? !!r.oneWord : !r.tradable,
+      features: r.features || {},
+      profile: triggerRowProfileOf(r),
+      gap,
+      dayRet,
+      closeRet,
+      triggered: gap >= 1 && gap <= 4,
+      win: dayRet > 0
+    })
+  }
+  return { rows, missing }
+}
+
+function triggerAgg(rows) {
+  const list = rows || []
+  const trig = list.filter((r) => r.triggered)
+  const wins = trig.filter((r) => r.win).length
+  const dayMap = new Map()
+  for (const r of trig) {
+    if (!dayMap.has(r.date)) dayMap.set(r.date, [])
+    dayMap.get(r.date).push(r)
+  }
+  const dayKeys = Array.from(dayMap.keys()).sort()
+  let topDate = null
+  let topN = 0
+  for (const d of dayKeys) {
+    const n = dayMap.get(d).length
+    if (n > topN) {
+      topN = n
+      topDate = d
+    }
+  }
+  const ex = trig.filter((r) => r.date !== topDate)
+  const exWins = ex.filter((r) => r.win).length
+  const dayWin = dayKeys.map((d) => {
+    const a = dayMap.get(d)
+    return (a.filter((r) => r.win).length / a.length) * 100
+  })
+  const dayRet = dayKeys.map((d) => mean(dayMap.get(d).map((r) => r.dayRet)))
+  return {
+    samples: list.length,
+    triggers: trig.length,
+    days: dayKeys.length,
+    winRate: trig.length ? round((wins / trig.length) * 100, 1) : null,
+    avgRet: trig.length ? round(mean(trig.map((r) => r.dayRet)), 2) : null,
+    closeUpRate: trig.length
+      ? round((trig.filter((r) => r.closeRet > 0).length / trig.length) * 100, 1)
+      : null,
+    avgCloseRet: trig.length ? round(mean(trig.map((r) => r.closeRet)), 2) : null,
+    dayEqWin: dayKeys.length ? round(mean(dayWin), 1) : null,
+    dayEqRet: dayKeys.length ? round(mean(dayRet), 2) : null,
+    topDay: topDate,
+    topDayN: topN,
+    exTriggers: ex.length,
+    exWinRate: ex.length ? round((exWins / ex.length) * 100, 1) : null,
+    exAvgRet: ex.length ? round(mean(ex.map((r) => r.dayRet)), 2) : null
+  }
+}
+
+/* 每日按同一排序取前 N：模拟“一天只从同口径里挑最极端的几只” */
+function triggerPolicy(rows, filterFn, cmpFn, topN = 5) {
+  const pool = (rows || []).filter(filterFn)
+  const byDate = new Map()
+  for (const r of pool) {
+    if (!byDate.has(r.date)) byDate.set(r.date, [])
+    byDate.get(r.date).push(r)
+  }
+  const picks = []
+  for (const d of Array.from(byDate.keys()).sort()) {
+    const list = byDate.get(d).slice().sort(cmpFn)
+    picks.push(...list.slice(0, topN))
+  }
+  const agg = triggerAgg(picks)
+  return { ...agg, picks: picks.length, pool: pool.length, perDay: topN }
+}
+
+function triggerVerdictOf(st) {
+  const t = num(st && st.triggers, 0)
+  if (!t) return { verdict: 'none', verdictLabel: '无触发样本', veto: false }
+  if (t < 8) return { verdict: 'thin', verdictLabel: '样本太薄', veto: false }
+  if (num(st.avgRet, 0) <= 0 || num(st.winRate, 0) < 45) {
+    return { verdict: 'negative', verdictLabel: '负期望', veto: true }
+  }
+  if (num(st.winRate, 0) >= 55 && num(st.avgRet, 0) > 0) {
+    return { verdict: 'positive', verdictLabel: '正期望', veto: false }
+  }
+  return { verdict: 'neutral', verdictLabel: '中性', veto: false }
+}
+
+function buildTriggerStudyStats(rows) {
+  const all = triggerAgg(rows)
+  const f = (r, k) => num(r.features && r.features[k], 0)
+  const isLbc12 = (r) => r.lbc >= 1 && r.lbc <= 2
+  const isStrongEarly = (r) =>
+    isLbc12(r) &&
+    r.tradable &&
+    f(r, 'earlySealNorm') >= 0.875 &&
+    f(r, 'sealRatioNorm') >= 0.2
+  const isWeakSeal = (r) =>
+    isLbc12(r) &&
+    r.tradable &&
+    f(r, 'blowNorm') === 0 &&
+    (f(r, 'earlySealNorm') < 0.5 || f(r, 'sealRatioNorm') < 0.1)
+  const contTradable = (r) => r.lbc >= 2 && r.tradable
+  const rules = {
+    weakSeal: triggerAgg(rows.filter(isWeakSeal)),
+    weakSealTop5: triggerPolicy(
+      rows,
+      isWeakSeal,
+      (a, b) =>
+        f(a, 'earlySealNorm') - f(b, 'earlySealNorm') ||
+        f(a, 'sealRatioNorm') - f(b, 'sealRatioNorm') ||
+        String(a.code).localeCompare(String(b.code))
+    ),
+    weakSealLbc1: triggerAgg(rows.filter((r) => r.lbc === 1 && isWeakSeal(r))),
+    earlySeal12: triggerAgg(
+      rows.filter(
+        (r) =>
+          isLbc12(r) &&
+          r.tradable &&
+          f(r, 'earlySealNorm') >= 0.75 &&
+          f(r, 'sealRatioNorm') >= 0.1 &&
+          f(r, 'blowNorm') === 0
+      )
+    ),
+    strongEarly: triggerAgg(rows.filter(isStrongEarly)),
+    contAll: triggerAgg(rows.filter(contTradable)),
+    contStrong: triggerAgg(rows.filter((r) => contTradable(r) && isStrongEarly(r))),
+    contNotStrong: triggerAgg(rows.filter((r) => contTradable(r) && !isStrongEarly(r))),
+    oneWord12: triggerAgg(rows.filter((r) => isLbc12(r) && r.oneWord))
+  }
+  const byProfile = new Map()
+  for (const r of rows) {
+    if (!byProfile.has(r.profile)) byProfile.set(r.profile, [])
+    byProfile.get(r.profile).push(r)
+  }
+  const profiles = []
+  for (const board of TRIGGER_BOARDS) {
+    for (const sealType of TRIGGER_SEALS) {
+      const key = `${board}|${sealType}`
+      const st = triggerAgg(byProfile.get(key) || [])
+      if (!st.samples && !byProfile.has(key)) continue
+      profiles.push({
+        key,
+        board,
+        sealType,
+        ...st,
+        ...triggerVerdictOf(st)
+      })
+    }
+  }
+  return {
+    all,
+    tradable: triggerAgg(rows.filter((r) => r.tradable)),
+    oneWord: triggerAgg(rows.filter((r) => r.oneWord)),
+    rules,
+    profiles
+  }
+}
+
+async function buildTriggerStudy(rawRows, { now = null } = {}) {
+  const list = (rawRows || []).filter((r) => r && r.code && r.date)
+  const clock = now || beijingNow()
+  let kline = { fetched: 0, failed: 0, needed: 0 }
+  try {
+    kline = await refreshTriggerKlines(list, clock)
+  } catch (err) {
+    kline = { fetched: 0, failed: 1, needed: 0 }
+  }
+  const cache = loadTriggerKlineCache()
+  const built = buildTriggerRows(list, cache, clock)
+  const rows = built.rows
+  const dates = Array.from(new Set(rows.map((r) => r.date))).sort()
+  const stats = buildTriggerStudyStats(rows)
+  const datesTxt = dates.length ? dates : [null]
+  return {
+    builtAt: new Date().toISOString(),
+    days: dates.length,
+    fromDate: datesTxt[0],
+    toDate: datesTxt[datesTxt.length - 1],
+    sampleRows: rows.length,
+    totalSamples: list.length,
+    missingBars: built.missing,
+    klineFetched: kline.fetched,
+    klineFailed: kline.failed,
+    ...stats
+  }
+}
+
+/* 给 Edge 层做单票体检：按画像查历史触发带统计，并给出是否一票否决 */
+function triggerCheckOf(cal, key) {
+  if (!cal || !cal.trigger || !key) return null
+  const list = cal.trigger.profiles || []
+  const p = list.find((x) => x.key === key)
+  if (!p) return null
+  return {
+    key: p.key,
+    board: p.board,
+    sealType: p.sealType,
+    samples: p.samples,
+    triggers: p.triggers,
+    days: p.days,
+    winRate: p.winRate,
+    avgRet: p.avgRet,
+    closeUpRate: p.closeUpRate,
+    avgCloseRet: p.avgCloseRet,
+    dayEqWin: p.dayEqWin,
+    dayEqRet: p.dayEqRet,
+    exTriggers: p.exTriggers,
+    exWinRate: p.exWinRate,
+    exAvgRet: p.exAvgRet,
+    verdict: p.verdict,
+    verdictLabel: p.verdictLabel,
+    veto: !!p.veto
+  }
+}
+
 async function buildPromotionCalibration({ days = CALIBRATION_DAYS, persist = true } = {}) {
   const pools = await fetchPools(days)
   if (pools.length < 4) throw new Error('历史涨停池不足，至少需要 4 个交易日')
@@ -628,6 +1060,46 @@ async function buildPromotionCalibration({ days = CALIBRATION_DAYS, persist = tr
       ? `2 板+ 子样本 AUC 的 95% 区间 ${contCI.low}–${contCI.high} 跨过 0.5，说明增量可能是噪声：模型权重已压到 ${Math.round(blendWeight * 100)}%，只用于排序，不做概率放大。`
       : null
 
+  /* 触发带体检：这些票只有次日竞价高开 1%–4% 才触发，单独统计画像胜率与开盘→收盘收益 */
+  let trigger = null
+  try {
+    trigger = await buildTriggerStudy(merged)
+  } catch (err) {
+    trigger = null
+    console.error('[calibration] trigger study failed:', err && err.message)
+  }
+  const pctTxt = (v) => (v == null ? '--' : `${v}%`)
+  const sgnTxt = (v) => (v == null ? '--' : `${v > 0 ? '+' : ''}${v}%`)
+  const triggerNotes = []
+  if (trigger && trigger.sampleRows) {
+    const a = trigger.all
+    const t = trigger.tradable
+    const ws = trigger.rules.weakSeal
+    const top = trigger.rules.weakSealTop5
+    const old = trigger.rules.earlySeal12
+    const strong = trigger.rules.strongEarly
+    const ow = trigger.rules.oneWord12
+    triggerNotes.push(
+      `触发带研究：以次日竞价高开 gap=(次日开盘−今收)/今收 判定，1%–4% 为触发带；收益用次日开盘→收盘。${trigger.sampleRows} 行 / ${trigger.days} 个交易日：触发 ${a.triggers} 次，胜率 ${pctTxt(a.winRate)}、开→收 ${sgnTxt(a.avgRet)}（剔除单日最集中 ${a.topDay || '--'} 后 ${a.exTriggers} 次 ${pctTxt(a.exWinRate)} / ${sgnTxt(a.exAvgRet)}）；可成交口径触发 ${t.triggers} 次，胜率 ${pctTxt(t.winRate)}、开→收 ${sgnTxt(t.avgRet)}。`
+    )
+    triggerNotes.push(
+      `触发带体检：1–2 板可成交、0 炸板且“午后封或封单<0.5%”的弱封组，触发 ${ws.triggers} 次，胜率 ${pctTxt(ws.winRate)}、开→收 ${sgnTxt(ws.avgRet)}；每日按首封最晚→封单最薄取前 5 后触发 ${top.triggers} 次，胜率 ${pctTxt(top.winRate)}、开→收 ${sgnTxt(top.avgRet)}（剔除最集中日 ${top.topDay || '--'} 后 ${top.exTriggers} 次 ${pctTxt(top.exWinRate)} / ${sgnTxt(top.exAvgRet)}）。`
+    )
+    triggerNotes.push(
+      `触发带体检：旧 T+1 早封口径近似（1–2 板、≤10:30 首封、0 炸板、封单 ≥0.5%）触发 ${old.triggers} 次，胜率 ${pctTxt(old.winRate)}、开→收 ${sgnTxt(old.avgRet)}；早封强封（≤10:00 首封且封单 ≥1%）触发 ${strong.triggers} 次，胜率 ${pctTxt(strong.winRate)}、开→收 ${sgnTxt(strong.avgRet)}；一字 / 秒板 1–2 板触发 ${ow.triggers} 次，胜率 ${pctTxt(ow.winRate)}、开→收 ${sgnTxt(ow.avgRet)}。旧早封观察已下线，替换为弱封转强观察。`
+    )
+    const negProfiles = (trigger.profiles || [])
+      .filter((p) => p.veto)
+      .map((p) => `${p.key}（${p.triggers} 次 ${pctTxt(p.winRate)} / ${sgnTxt(p.avgRet)}）`)
+    triggerNotes.push(
+      `触发带体检按画像判定“负期望”（触发 ≥8 次且开→收均值 ≤0 或胜率 <45%）：${
+        negProfiles.length ? negProfiles.join('、') : '无'
+      }；这些画像只降权 / 移出隔夜三强与准备池，不改变晋级榜排序。小样本、单日集中、规则来自同批样本事后筛选，隔夜观察口径不等于可实现收益。`
+    )
+  } else {
+    triggerNotes.push('触发带研究：K 线缓存或次日行情不足，本次未生成触发统计；不启用触发带过滤。')
+  }
+
   const output = {
     ok: true,
     version: CALIBRATION_VERSION,
@@ -656,6 +1128,7 @@ async function buildPromotionCalibration({ days = CALIBRATION_DAYS, persist = tr
         : null
     },
     buckets: bucketTable(labeled),
+    trigger,
     notes: [
       '样本为 00/60 主板涨停股，剔除 ST / 退市 / 双创 20cm；标签是次日连板数继续抬升。',
       '走样本外：每个测试日只用它之前的样本训练，标签是次日结果；没有用未来数据。',
@@ -665,6 +1138,7 @@ async function buildPromotionCalibration({ days = CALIBRATION_DAYS, persist = tr
       'AUC 用分层 bootstrap 估计 95% 区间；2 板+ 区间跨 0.5 时权重上限压到 30%，避免把噪声当优势。',
       ...(ciCapNote ? [ciCapNote] : []),
       ...(contNote ? [contNote] : []),
+      ...triggerNotes,
       '这是排序与风险过滤，不是胜率承诺；风格切换、流动性变化和拥挤交易都会让模型失效。'
     ],
     rawSamples: merged
@@ -815,6 +1289,22 @@ function calibrationSummary(cal) {
           }
         : null,
     buckets: Array.isArray(cal.buckets) ? cal.buckets.slice(0, 8) : [],
+    trigger: cal.trigger
+      ? {
+          builtAt: cal.trigger.builtAt,
+          days: cal.trigger.days,
+          fromDate: cal.trigger.fromDate,
+          toDate: cal.trigger.toDate,
+          sampleRows: cal.trigger.sampleRows,
+          totalSamples: cal.trigger.totalSamples,
+          missingBars: cal.trigger.missingBars,
+          all: cal.trigger.all,
+          tradable: cal.trigger.tradable,
+          oneWord: cal.trigger.oneWord,
+          rules: cal.trigger.rules,
+          profiles: Array.isArray(cal.trigger.profiles) ? cal.trigger.profiles : []
+        }
+      : null,
     notes: Array.isArray(cal.notes) ? cal.notes : []
   }
 }
@@ -833,7 +1323,9 @@ module.exports = {
   contextOf,
   bucketKeyOf,
   isMainboard,
-  isTradableBoard
+  isTradableBoard,
+  triggerProfileKeyOf,
+  triggerCheckOf
 }
 
 if (require.main === module) {

@@ -335,6 +335,27 @@ const overnightRumorCount = computed(() =>
   ).length
 )
 const overnightExecutable = computed(() => overnightRecs.value.filter((c) => c.canExecute).length)
+const overnightVetoed = computed(
+  () => (overnight.value && overnight.value.triggerVetoed) || []
+)
+const overnightVetoText = computed(() =>
+  overnightVetoed.value
+    .map((v) => {
+      const wr = v.winRate == null ? '--' : `${v.winRate}%`
+      const ret = v.avgRet == null ? '--' : `${v.avgRet > 0 ? '+' : ''}${v.avgRet}%`
+      return `${v.name}（${v.profile} · 触发 ${v.triggers} 次 · 胜率 ${wr} · 开→收 ${ret}）`
+    })
+    .join('、')
+)
+
+function triggerChipClass(c) {
+  if (c && c.triggerVeto) return 'chip--red'
+  const v = c && c.triggerCheck && c.triggerCheck.verdict
+  if (v === 'positive') return 'chip--green'
+  if (v === 'negative') return 'chip--red'
+  if (v === 'thin') return 'chip--warn'
+  return 'chip--dim'
+}
 const overnightTimeLabel = computed(() => {
   const key = overnight.value && overnight.value.mode ? overnight.value.mode.key : ''
   if (key === 'final') return '推荐'
@@ -1010,6 +1031,9 @@ onBeforeUnmount(() => {
           </header>
 
           <p v-if="tailBoard.status !== 'before'" class="tail-reason">{{ tailBoard.reason }}</p>
+          <p v-if="tailBoard.ledger && tailBoard.ledger.weak" class="tail-ledger-warn">
+            ! {{ tailBoard.ledger.text }}
+          </p>
 
           <div v-if="tailItems.length" class="tail-list">
             <article v-for="(t, idx) in tailItems" :key="t.code" class="ac-card tail-card">
@@ -1462,6 +1486,11 @@ onBeforeUnmount(() => {
               >{{ overnightTimeLabel }} {{ c.recommendTime }}</span>
               <span class="chip" :class="statusChipClass(c)">{{ c.displayLabel }}</span>
               <span class="chip" :class="catChipClass(c.cat)">{{ c.cat.label }}</span>
+              <span
+                v-if="c.triggerCheck"
+                class="chip"
+                :class="triggerChipClass(c)"
+              >{{ c.triggerProfile }} · {{ c.triggerCheck.verdictLabel }}</span>
               <span v-for="tag in c.tags" :key="tag" class="tag">{{ tag }}</span>
             </div>
 
@@ -1613,6 +1642,11 @@ onBeforeUnmount(() => {
               <span v-if="c.recommendTime" class="time-pill">{{ overnightTimeLabel }} {{ c.recommendTime }}</span>
               <span class="chip" :class="statusChipClass(c)">{{ c.displayLabel }}</span>
               <span class="chip" :class="catChipClass(c.cat)">{{ c.cat.label }}</span>
+              <span
+                v-if="c.triggerCheck"
+                class="chip"
+                :class="triggerChipClass(c)"
+              >{{ c.triggerProfile }} · {{ c.triggerCheck.verdictLabel }}</span>
               <span v-for="tag in c.tags" :key="tag" class="tag">{{ tag }}</span>
             </div>
 
@@ -1664,8 +1698,48 @@ onBeforeUnmount(() => {
                 <small>准备分</small>
               </div>
               <span class="chip" :class="statusChipClass(c)">{{ c.displayLabel }}</span>
+              <span v-if="c.triggerVeto" class="chip chip--red">触发带负期望</span>
             </div>
           </div>
+        </section>
+
+        <section
+          v-if="overnightVetoed.length"
+          class="section"
+        >
+          <header class="section-head">
+            <span class="section-title">触发带负期望 · 已移出三强与准备池</span>
+            <span class="section-count">{{ overnightVetoed.length }} 只</span>
+          </header>
+          <p class="section-note">
+            次日高开 1%–4% 触发带的历史开→收为负期望（触发 ≥8 次且均值 ≤0 或胜率 &lt;45%），只写风险提示，不再进入隔夜三强与准备池：
+            {{ overnightVetoText }}。
+          </p>
+        </section>
+
+        <section
+          v-if="(overnight.t1Watch && overnight.t1Watch.length) || overnight.t1Note"
+          class="section"
+        >
+          <header class="section-head">
+            <span class="section-title">T+1 弱封转强 1–2 板 · 只观察</span>
+            <span class="section-count">
+              {{ (overnight.t1Watch || []).length }} 只 · 不计推荐 / 胜率
+            </span>
+          </header>
+          <div v-if="overnight.t1Watch && overnight.t1Watch.length" class="panel watch-panel">
+            <div v-for="c in overnight.t1Watch" :key="'t1-' + c.code" class="watch-row">
+              <div class="watch-main">
+                <b>{{ c.name }}</b>
+                <small>
+                  {{ c.code }} · {{ c.sector || '未分类' }} · {{ c.lbc }} 板 · 首封 {{ c.firstSealLabel }}
+                </small>
+                <small v-if="c.why && c.why.length" class="watch-node">{{ c.why[0] }}</small>
+              </div>
+              <span class="chip chip--dim">{{ c.sealKind || '只观察' }}</span>
+            </div>
+          </div>
+          <p class="section-note">{{ overnight.t1Note }}</p>
         </section>
 
         <section v-if="overnight.watchSectors && overnight.watchSectors.length" class="section">
@@ -2411,6 +2485,17 @@ onBeforeUnmount(() => {
   font-size: 11px;
   line-height: 1.6;
   color: var(--muted);
+}
+
+.tail-ledger-warn {
+  margin: 6px 0 0;
+  padding: 7px 9px;
+  border: 1px solid rgba(255, 180, 94, 0.22);
+  border-radius: 6px;
+  background: rgba(255, 180, 94, 0.06);
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: var(--warn);
 }
 
 .tail-list {
