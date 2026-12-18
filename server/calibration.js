@@ -841,6 +841,65 @@ function triggerAgg(rows) {
   }
 }
 
+/* 高开分档（触发带以外的过热带 / 低开带）：按次日竞价高开分档看开盘→收盘。
+ * topDay 取“贡献最大的一天”（当日收益合计），剔除后再算一次，避免一天定生死 */
+const GAP_BANDS = [
+  { key: 'lt0', label: '<0%', test: (g) => g < 0 },
+  { key: '0to1', label: '0–1%', test: (g) => g >= 0 && g < 1 },
+  { key: '1to2', label: '1–2%', test: (g) => g >= 1 && g < 2 },
+  { key: '2to3', label: '2–3%', test: (g) => g >= 2 && g < 3 },
+  { key: '3to4', label: '3–4%', test: (g) => g >= 3 && g < 4 },
+  { key: '4to6', label: '4–6%', test: (g) => g >= 4 && g < 6 },
+  { key: '6to7', label: '6–7%', test: (g) => g >= 6 && g < 7 },
+  { key: 'ge7', label: '≥7%', test: (g) => g >= 7 }
+]
+const GAP_OVERHEAT = 7
+
+function returnAgg(rows) {
+  const list = (rows || []).filter((r) => r && r.dayRet != null && isFinite(r.dayRet))
+  if (!list.length) {
+    return {
+      samples: 0,
+      days: 0,
+      winRate: null,
+      avgRet: null,
+      dayPosRate: null,
+      dayEqRet: null,
+      topDay: null,
+      topDayN: 0,
+      exSamples: 0,
+      exWinRate: null,
+      exAvgRet: null
+    }
+  }
+  const dayMap = new Map()
+  for (const r of list) {
+    if (!dayMap.has(r.date)) dayMap.set(r.date, [])
+    dayMap.get(r.date).push(r.dayRet)
+  }
+  const dayStats = Array.from(dayMap.entries()).map(([d, arr]) => ({
+    d,
+    n: arr.length,
+    sum: arr.reduce((s, v) => s + v, 0),
+    avg: mean(arr)
+  }))
+  const top = dayStats.slice().sort((a, b) => b.sum - a.sum)[0]
+  const ex = list.filter((r) => r.date !== top.d)
+  return {
+    samples: list.length,
+    days: dayStats.length,
+    winRate: round((list.filter((r) => r.dayRet > 0).length / list.length) * 100, 1),
+    avgRet: round(mean(list.map((r) => r.dayRet)), 2),
+    dayPosRate: round((dayStats.filter((x) => x.avg > 0).length / dayStats.length) * 100, 1),
+    dayEqRet: round(mean(dayStats.map((x) => x.avg)), 2),
+    topDay: top.d,
+    topDayN: top.n,
+    exSamples: ex.length,
+    exWinRate: ex.length ? round((ex.filter((r) => r.dayRet > 0).length / ex.length) * 100, 1) : null,
+    exAvgRet: ex.length ? round(mean(ex.map((r) => r.dayRet)), 2) : null
+  }
+}
+
 /* 每日按同一排序取前 N：模拟“一天只从同口径里挑最极端的几只” */
 function triggerPolicy(rows, filterFn, cmpFn, topN = 5) {
   const pool = (rows || []).filter(filterFn)
@@ -933,13 +992,105 @@ function buildTriggerStudyStats(rows) {
       })
     }
   }
+  const bandPool = rows.filter((r) => r.gap != null && isFinite(r.gap))
+  const gapBands = GAP_BANDS.map((b) => {
+    const inBand = bandPool.filter((r) => b.test(r.gap))
+    return {
+      key: b.key,
+      label: b.label,
+      tradable: returnAgg(inBand.filter((r) => r.tradable)),
+      oneWord: returnAgg(inBand.filter((r) => r.oneWord && !r.tradable))
+    }
+  })
+  const ge7 = gapBands.find((b) => b.key === 'ge7') || {
+    tradable: returnAgg([]),
+    oneWord: returnAgg([])
+  }
+  const studies = {
+    /* 高位弱转强 / 反核观察：3 板+ 可成交、次日竞价低开，开盘→收盘 */
+    highBoardLowOpen: returnAgg(rows.filter((r) => r.lbc >= 3 && r.tradable && r.gap < 0)),
+    /* 对照组：可成交首板次日开盘→收盘（用于和首板回调低吸对比） */
+    firstBoardBase: returnAgg(rows.filter((r) => r.lbc === 1 && r.tradable))
+  }
   return {
     all,
     tradable: triggerAgg(rows.filter((r) => r.tradable)),
     oneWord: triggerAgg(rows.filter((r) => r.oneWord)),
     rules,
-    profiles
+    profiles,
+    gapBands,
+    overheat: {
+      threshold: GAP_OVERHEAT,
+      tradable: ge7.tradable,
+      oneWord: ge7.oneWord
+    },
+    studies
   }
+}
+
+/* 外部玩法复检：首板回调低吸（华安证券 2026-03 报告口径近似）
+ * 可成交首板后 T+1–T+5 首次收盘回落至首板收盘 −7%~+3%（当天继续涨停不算回调日）；
+ * 按回调日收盘买、次日收盘卖，次日收盘涨停则顺延一天。K 线缓存没有成交量，无法做缩量 / 市值 / 情绪过滤。 */
+function buildFirstBoardPullbackStudy(rows, cache, clock) {
+  const now = clock || beijingNow()
+  const todayStr = dateStamp(now)
+  const final = hhmm(now) >= '15:02'
+  const pool = (rows || []).filter((r) => r && r.lbc === 1 && r.tradable)
+  const trades = []
+  let noPullback = 0
+  let pending = 0
+  for (const r of pool) {
+    const entry = cache && cache.codes ? cache.codes[r.code] : null
+    const bars = entry && Array.isArray(entry.bars) ? entry.bars : null
+    if (!bars || !bars.length) continue
+    let idx = -1
+    for (let i = bars.length - 1; i >= 0; i--) {
+      if (bars[i].date === r.date) {
+        idx = i
+        break
+      }
+    }
+    if (idx < 0) continue
+    const c0 = num(bars[idx].close, 0)
+    if (!(c0 > 0)) continue
+    let k = -1
+    for (let j = 1; j <= 5; j++) {
+      const b = bars[idx + j]
+      if (!b) break
+      if (b.date === todayStr && !final) break
+      if (!(b.close > 0)) break
+      if (b.close >= c0 * 1.095) continue
+      const rel = (b.close - c0) / c0
+      if (rel >= -0.07 && rel <= 0.03) {
+        k = j
+        break
+      }
+    }
+    if (k < 0) {
+      noPullback++
+      continue
+    }
+    const pb = bars[idx + k]
+    const nb = bars[idx + k + 1]
+    if (!nb || (nb.date === todayStr && !final)) {
+      pending++
+      continue
+    }
+    let exit = nb
+    if (nb.close >= pb.close * 1.095) {
+      const nb2 = bars[idx + k + 2]
+      if (nb2 && !(nb2.date === todayStr && !final)) exit = nb2
+    }
+    if (!(exit.close > 0)) {
+      pending++
+      continue
+    }
+    trades.push({
+      date: r.date,
+      dayRet: round(((exit.close - pb.close) / pb.close) * 100, 2)
+    })
+  }
+  return { ...returnAgg(trades), pool: pool.length, noPullback, pending }
 }
 
 async function buildTriggerStudy(rawRows, { now = null } = {}) {
@@ -956,6 +1107,11 @@ async function buildTriggerStudy(rawRows, { now = null } = {}) {
   const rows = built.rows
   const dates = Array.from(new Set(rows.map((r) => r.date))).sort()
   const stats = buildTriggerStudyStats(rows)
+  try {
+    if (stats.studies) stats.studies.firstBoardPullback = buildFirstBoardPullbackStudy(rows, cache, clock)
+  } catch (err) {
+    if (stats.studies) stats.studies.firstBoardPullback = null
+  }
   const datesTxt = dates.length ? dates : [null]
   return {
     builtAt: new Date().toISOString(),
@@ -1088,6 +1244,37 @@ async function buildPromotionCalibration({ days = CALIBRATION_DAYS, persist = tr
     triggerNotes.push(
       `触发带体检：旧 T+1 早封口径近似（1–2 板、≤10:30 首封、0 炸板、封单 ≥0.5%）触发 ${old.triggers} 次，胜率 ${pctTxt(old.winRate)}、开→收 ${sgnTxt(old.avgRet)}；早封强封（≤10:00 首封且封单 ≥1%）触发 ${strong.triggers} 次，胜率 ${pctTxt(strong.winRate)}、开→收 ${sgnTxt(strong.avgRet)}；一字 / 秒板 1–2 板触发 ${ow.triggers} 次，胜率 ${pctTxt(ow.winRate)}、开→收 ${sgnTxt(ow.avgRet)}。旧早封观察已下线，替换为弱封转强观察。`
     )
+    const bands = Array.isArray(trigger.gapBands) ? trigger.gapBands : []
+    const bandTxt = (key) => {
+      const b = bands.find((x) => x.key === key)
+      const st = b && b.tradable
+      if (!st || !st.samples) return '--'
+      return `${st.samples} 次 / ${st.days} 日，胜率 ${pctTxt(st.winRate)}、开→收 ${sgnTxt(st.avgRet)}`
+    }
+    const ov = trigger.overheat || {}
+    if (ov.tradable && ov.tradable.samples) {
+      triggerNotes.push(
+        `高开分档体检（可成交、开盘→收盘）：<0% ${bandTxt('lt0')}；0–1% ${bandTxt('0to1')}；1–2% ${bandTxt('1to2')}；2–3% ${bandTxt('2to3')}；3–4% ${bandTxt('3to4')}；4–6% ${bandTxt('4to6')}；6–7% ${bandTxt('6to7')}；≥7% ${bandTxt('ge7')}（剔除贡献最大单日 ${ov.tradable.topDay || '--'} 后 ${ov.tradable.exSamples} 次，胜率 ${pctTxt(ov.tradable.exWinRate)}、开→收 ${sgnTxt(ov.tradable.exAvgRet)}）。一字 ≥7%：${
+          ov.oneWord && ov.oneWord.samples
+            ? `${ov.oneWord.samples} 次 / ${ov.oneWord.days} 日，胜率 ${pctTxt(ov.oneWord.winRate)}、开→收 ${sgnTxt(ov.oneWord.avgRet)}`
+            : '--'
+        }。高开 ≥7% 是兑现区不是买点，与“高开 >6% 放弃”的执行纪律一致；1%–4% 触发带继续沿用。`
+      )
+    }
+    const studies = trigger.studies || {}
+    if (studies.highBoardLowOpen && studies.highBoardLowOpen.samples) {
+      const h = studies.highBoardLowOpen
+      triggerNotes.push(
+        `3 板+ 可成交次日低开（gap<0）开盘→收盘：${h.samples} 次 / ${h.days} 日，胜率 ${pctTxt(h.winRate)}、均值 ${sgnTxt(h.avgRet)}（剔除贡献最大单日 ${h.topDay || '--'} 后 ${h.exSamples} 次，胜率 ${pctTxt(h.exWinRate)}、均值 ${sgnTxt(h.exAvgRet)}）。只作“高位弱转强”观察统计，不新增推荐通道，低开当天要盘中确认承接。`
+      )
+    }
+    if (studies.firstBoardPullback && studies.firstBoardPullback.samples) {
+      const p = studies.firstBoardPullback
+      const base = studies.firstBoardBase || {}
+      triggerNotes.push(
+        `外部玩法复检·首板回调低吸（近似口径：可成交首板后 5 日内首次收盘回落至首板收盘 −7%~+3%，按回调日收盘买、次日收盘卖，次日收盘涨停顺延一天；K 线无成交量，无缩量 / 市值 / 情绪过滤）：${p.samples} 次 / ${p.days} 日，胜率 ${pctTxt(p.winRate)}、均值 ${sgnTxt(p.avgRet)}（剔除贡献最大单日 ${p.topDay || '--'} 后 ${p.exSamples} 次，胜率 ${pctTxt(p.exWinRate)}、均值 ${sgnTxt(p.exAvgRet)}）；同批可成交首板次日开→收 ${pctTxt(base.winRate)} / ${sgnTxt(base.avgRet)}。本地样本不支持落地低吸，不加入推荐。`
+      )
+    }
     const negProfiles = (trigger.profiles || [])
       .filter((p) => p.veto)
       .map((p) => `${p.key}（${p.triggers} 次 ${pctTxt(p.winRate)} / ${sgnTxt(p.avgRet)}）`)
@@ -1302,7 +1489,10 @@ function calibrationSummary(cal) {
           tradable: cal.trigger.tradable,
           oneWord: cal.trigger.oneWord,
           rules: cal.trigger.rules,
-          profiles: Array.isArray(cal.trigger.profiles) ? cal.trigger.profiles : []
+          profiles: Array.isArray(cal.trigger.profiles) ? cal.trigger.profiles : [],
+          gapBands: Array.isArray(cal.trigger.gapBands) ? cal.trigger.gapBands : [],
+          overheat: cal.trigger.overheat || null,
+          studies: cal.trigger.studies || null
         }
       : null,
     notes: Array.isArray(cal.notes) ? cal.notes : []

@@ -1550,6 +1550,20 @@ function buildHotshotSection(items, cal = null) {
     }
     t1Note += ' 样本量小、单日集中、排序来自同批样本的事后筛选，只作观察，不是胜率承诺。'
   }
+  /* 高开过热带（≥7%）：不是买点；有历史样本才展示数字 */
+  const overheat = trigger && trigger.overheat ? trigger.overheat : null
+  const overheatNote =
+    overheat && overheat.tradable && overheat.tradable.samples
+      ? `高开过热 ≥7% 不追：可成交历史样本 ${overheat.tradable.samples} 次 / ${overheat.tradable.days} 日开盘→收盘均值 ${signedPct(
+          overheat.tradable.avgRet
+        )}、胜率 ${pctText(overheat.tradable.winRate)}（剔除最大单日 ${overheat.tradable.exSamples} 次 ${pctText(
+          overheat.tradable.exWinRate
+        )} / ${signedPct(overheat.tradable.exAvgRet)}）；一字 ≥7% ${
+          overheat.oneWord && overheat.oneWord.samples
+            ? `${pctText(overheat.oneWord.winRate)} / ${signedPct(overheat.oneWord.avgRet)}`
+            : '--'
+        }。高开 ≥7% 是兑现区不是买点，与“高开 >6% 放弃”一致。`
+      : null
 
   const todayList = hits.map((x, i) => ({
     rank: i + 1,
@@ -1695,6 +1709,7 @@ function buildHotshotSection(items, cal = null) {
       '明日待选只从“三关全过 + 板块龙一”的 1–2 板里取；板块龙头是 3 板或只过 1–2 关时，宁可空仓，不降标准补位。',
       'T+1 弱封转强 1–2 板只做观察：1–2 板、今日可成交、0 炸板、午后封（首封晚于 11:30）或薄封（封单 <0.5%），每日按首封最晚→封单最薄取前 5；旧“早封 1–2 板”口径在历史触发带里是负期望，已下线。',
       '触发带体检：按“板位 × 封板形态（一字秒板 / 午后封 / 薄封 / 早封强封 / 其他）”统计次日高开 1%–4% 后的开盘→收盘收益；负期望画像写入风险提示，隔夜三强与准备池直接剔除，不改变晋级榜排序。',
+      ...(overheatNote ? [overheatNote] : []),
       '20cm / 北交所标的（科创板 688/689、创业板 300/301、北交所 4/8/92）不进入今日命中、明日待选与观察清单；涨停统计仍按全市场。',
       '北京炒家偏好首板套利、板块效应与缩量二板；92科比只做高位龙头或低位首板 / 一进二，避开中位；全能的野人强调龙空龙，不是龙一就空仓。以上来自公开访谈与复盘总结，未验证其宣称胜率。',
       '板块采用行业板块口径，和概念题材不完全等价；打板前必须人工核对催化与同板块是否真的一条主线。',
@@ -6225,6 +6240,15 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
         overnightTrig.rules.earlySeal12.winRate
       )}、开→收均值 ${oSgn(overnightTrig.rules.earlySeal12.avgRet)}，已下线。`
     : '旧早封口径已下线。'
+  const ovT = overnightTrig && overnightTrig.overheat ? overnightTrig.overheat.tradable : null
+  const overheatRule =
+    ovT && ovT.samples
+      ? `高开过热 ≥7% 不追：可成交历史样本 ${ovT.samples} 次 / ${ovT.days} 日，开→收均值 ${oSgn(
+          ovT.avgRet
+        )}、胜率 ${oPct(ovT.winRate)}（剔除最大单日 ${ovT.exSamples} 次 ${oPct(ovT.exWinRate)} / ${oSgn(
+          ovT.exAvgRet
+        )}）；从昨日持有过来的在 ≥7% 兑现，不在竞价追。`
+      : ''
 
   const rules = [
     '只在三关通过 + 情绪修复/主升时制定隔夜计划；冰点、退潮、混沌都不挂。',
@@ -6248,6 +6272,7 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
     `T+1 弱封转强 1–2 板只做观察：1–2 板、今日可成交、0 炸板、午后封（首封晚于 11:30）或薄封（封单 <0.5%），每日按首封最晚→封单最薄取前 5；${laneRule}${oldRule}不占三强名额，不计推荐胜率。`,
     '剔除科创板 688/689、创业板 300/301 的 20cm 与北交所 4/8/92 的 30cm；它们不进入隔夜推荐与准备池，避免和 10cm 打板纪律混用。',
     '竞价高开 1%–4% 才执行；高开超过 6% 放弃，低开超过 -2% 放弃。',
+    ...(overheatRule ? [overheatRule] : []),
     '单票 ≤ 10%，隔夜总仓 ≤ 30%；次日竞价不及预期先撤单，不摊低成本。',
     '所有价格都是条件区间，不是预测；跳空、滑点、停牌都可能让计划失效。'
   ]

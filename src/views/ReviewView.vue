@@ -108,6 +108,18 @@ const calTriggerProfiles = computed(() => {
   if (!t || !Array.isArray(t.profiles)) return []
   return t.profiles.filter((p) => p && p.samples)
 })
+const calGapBands = computed(() => {
+  const t = calTrigger.value
+  if (!t || !Array.isArray(t.gapBands)) return []
+  return t.gapBands.filter((b) => b && b.tradable && b.tradable.samples > 0)
+})
+const calOverheat = computed(() => {
+  const t = calTrigger.value
+  const ov = t && t.overheat
+  if (!ov || !ov.tradable || !ov.tradable.samples) return null
+  return ov
+})
+const calStudies = computed(() => (calTrigger.value && calTrigger.value.studies) || null)
 const showCalibration = ref(false)
 const showRejected = ref(false)
 const hotshot = computed(() => (plan.value && plan.value.hotshot) || null)
@@ -413,6 +425,20 @@ function triggerRuleStatText(st) {
 function triggerProfileCell(p) {
   if (!p || !p.triggers) return '--'
   return `${p.winRate == null ? '--' : `${p.winRate}%`} / ${signed(p.avgRet)}`
+}
+
+function gapBandCell(st) {
+  if (!st || !st.samples) return '--'
+  return `${st.winRate == null ? '--' : `${st.winRate}%`} / ${signed(st.avgRet)}`
+}
+
+function returnAggText(st) {
+  if (!st || !st.samples) return '--'
+  const base = `${st.samples} 次 / ${st.days} 日 · 胜率 ${st.winRate == null ? '--' : `${st.winRate}%`} · 均值 ${signed(st.avgRet)}`
+  const ex = st.topDay
+    ? ` · 剔除最大单日 ${shortDate(st.topDay)} 后 ${st.exSamples} 次 ${st.exWinRate == null ? '--' : `${st.exWinRate}%`} / ${signed(st.exAvgRet)}`
+    : ''
+  return base + ex
 }
 
 function shortDate(stamp) {
@@ -1550,6 +1576,39 @@ function tierTone(v) {
             </p>
             <p v-for="r in calTriggerRules" :key="'tr-' + r.key" class="cal-line">
               <b>{{ r.label }}</b>：{{ triggerRuleStatText(r.stat) }}。<em class="cal-trigger-note">{{ r.note }}</em>
+            </p>
+            <div v-if="calGapBands.length" class="cal-buckets">
+              <div class="cal-bucket-head"><span>高开分档 · 可成交｜胜率 / 开→收</span><span>样本 / 日</span><span>胜率 / 均值</span></div>
+              <div
+                v-for="b in calGapBands"
+                :key="'gb-' + b.key"
+                class="cal-bucket-row"
+                :class="{ 'is-overheat': b.key === 'ge7' }"
+              >
+                <span>高开 {{ b.label }}</span>
+                <span>{{ b.tradable.samples }} / {{ b.tradable.days }}</span>
+                <b>{{ gapBandCell(b.tradable) }}</b>
+              </div>
+            </div>
+            <p v-if="calOverheat" class="cal-line">
+              <b>高开过热 ≥7%</b>：可成交 {{ returnAggText(calOverheat.tradable) }}；
+              <template v-if="calOverheat.oneWord && calOverheat.oneWord.samples">
+                一字 {{ returnAggText(calOverheat.oneWord) }}。
+              </template>
+              高开 ≥7% 是兑现区不是买点，和“高开 &gt;6% 放弃”的执行纪律一致。
+            </p>
+            <p v-if="calStudies && calStudies.highBoardLowOpen && calStudies.highBoardLowOpen.samples" class="cal-line">
+              <b>3 板+ 低开观察</b>：可成交 3 板+ 次日低开（gap&lt;0）开盘→收盘 {{ returnAggText(calStudies.highBoardLowOpen) }}；
+              只作“高位弱转强”观察统计，不新增推荐通道，低开当天要盘中确认承接。
+            </p>
+            <p v-if="calStudies && calStudies.firstBoardPullback && calStudies.firstBoardPullback.samples" class="cal-line">
+              <b>外部玩法复检 · 首板回调低吸（未采用）</b>：可成交首板后 5 日内首次收盘回落至首板收盘 −7%~+3%，
+              按回调日收盘买、次日收盘卖（次日收盘涨停顺延一天；K 线无成交量，无缩量过滤）——
+              {{ returnAggText(calStudies.firstBoardPullback) }}；
+              <template v-if="calStudies.firstBoardBase && calStudies.firstBoardBase.samples">
+                同批可成交首板次日开→收 {{ gapBandCell(calStudies.firstBoardBase) }}。
+              </template>
+              本地样本不支持落地低吸，不加入推荐。
             </p>
             <div v-if="calTriggerProfiles.length" class="cal-buckets">
               <div class="cal-bucket-head"><span>画像</span><span>样本 / 触发</span><span>触发胜率 / 开→收</span></div>
@@ -2775,6 +2834,14 @@ function tierTone(v) {
 
 .cal-trigger .cal-buckets .cal-bucket-row b {
   text-align: right;
+}
+
+.cal-trigger .cal-buckets .cal-bucket-row.is-overheat {
+  background: var(--down-soft);
+}
+
+.cal-trigger .cal-buckets .cal-bucket-row.is-overheat b {
+  color: var(--down);
 }
 
 .cal-trigger-note {
