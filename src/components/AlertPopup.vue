@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, watch } from 'vue'
 import { fmtMoney, fmtPct, fmtPrice, pctTone } from '../lib/format'
+import { alertSalient } from '../lib/highlight'
 
 const props = defineProps({
   alert: { type: Object, default: null },
@@ -23,6 +24,11 @@ const isSpillSummary = computed(
 const isIntraday = computed(
   () => !!(props.alert && (props.alert.intraday || props.alert.alertMode === 'intraday'))
 )
+const salientLine = computed(() => {
+  const a = props.alert
+  if (!a || isTail.value || a.tailSummary) return ''
+  return alertSalient(a)
+})
 const duration = computed(() => (isSummary.value ? 24000 : 16000))
 
 /* 竞价定稿的具体时间标签：弹窗里同时保留触发时刻，避免只看到“刚刚” */
@@ -247,6 +253,15 @@ function onCatalyst() {
             </div>
           </div>
 
+          <div
+            v-if="salientLine"
+            class="salient-box alert-salient"
+            :class="{ 'salient-box--hot': actionable }"
+          >
+            <span class="salient-tag">显著点</span>
+            <span class="salient-text">{{ salientLine }}</span>
+          </div>
+
           <div class="alert-lines">
             <p v-for="line in alert.reasons.slice(0, 2)" :key="line"><span>·</span>{{ line }}</p>
           </div>
@@ -257,8 +272,11 @@ function onCatalyst() {
             {{ windowLine }}
             <template v-if="alert.limitUp != null"> · 涨停价 {{ fmtPrice(alert.limitUp) }}</template>
           </p>
-          <p class="alert-rec-time mono">
-            {{ alert.spill ? '标记' : '推荐' }} {{ alert.recommendTime || alert.time }} · 本次触发 {{ alert.time }}
+          <p class="alert-rec-time">
+            <span class="time-pill" :class="{ 'time-pill--hot': actionable }">
+              {{ alert.spill ? '标记' : '推荐' }} {{ alert.recommendTime || alert.time }}
+            </span>
+            <span class="mono">本次触发 {{ alert.time }}</span>
           </p>
 
           <p class="alert-foot-note">{{ footNote }}</p>
@@ -655,9 +673,19 @@ function onCatalyst() {
   letter-spacing: 0.03em;
 }
 
+.alert-salient {
+  position: relative;
+  z-index: 1;
+  margin-top: 8px;
+}
+
 .alert-rec-time {
   position: relative;
   z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
   margin: 3px 0 0;
   font-size: 10px;
   color: var(--muted);

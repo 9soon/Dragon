@@ -7,6 +7,7 @@ import {
   pastRecommendations,
   recommendationUpdatedAt
 } from '../lib/alerts'
+import { alertSalient } from '../lib/highlight'
 
 defineProps({
   compact: { type: Boolean, default: false },
@@ -66,13 +67,17 @@ function isHotScore(score) {
         v-for="(r, idx) in currentRecommendations"
         :key="r.key"
         class="rec-row"
-        :class="{ 'is-hot': isHotScore(r.alertScore) }"
+        :class="{ 'is-hot': isHotScore(r.alertScore), 'is-high': r.confidence === 'high' }"
       >
         <span class="rec-rank">{{ idx + 1 }}</span>
         <div class="rec-body">
           <div class="rec-name">
             <b>{{ r.name }}</b>
             <span class="mono">{{ r.code }}</span>
+            <span
+              class="time-pill"
+              :class="{ 'time-pill--hot': r.confidence === 'high' }"
+            >推荐 {{ r.recommendTime || '--:--:--' }}</span>
             <span class="chip chip--gold">{{ r.statusLabel }}</span>
             <span v-if="r.sectorSealCount >= 2" class="chip chip--blue">同板块 {{ r.sectorSealCount }} 只贴板</span>
             <span v-if="r.confidence === 'high'" class="chip chip--red">高置信</span>
@@ -82,7 +87,6 @@ function isHotScore(score) {
           </div>
           <div class="rec-line">
             <span>{{ r.sector }}</span>
-            <span class="mono rec-time">推荐 {{ r.recommendTime }}</span>
             <span
               v-if="r.lastSeenTime && r.lastSeenTime !== r.recommendTime"
               class="mono rec-time"
@@ -90,6 +94,14 @@ function isHotScore(score) {
           </div>
           <div v-if="r.pathLabel" class="rec-line rec-path">
             <span>{{ r.pathLabel }}</span>
+          </div>
+          <div
+            v-if="alertSalient(r)"
+            class="salient-box"
+            :class="{ 'salient-box--hot': r.confidence === 'high' }"
+          >
+            <span class="salient-tag">显著点</span>
+            <span class="salient-text">{{ alertSalient(r) }}</span>
           </div>
           <div class="rec-meta">
             <span>现价 {{ fmtPrice(r.price) }}</span>
@@ -202,6 +214,23 @@ function isHotScore(score) {
   background:
     radial-gradient(100% 100% at 100% 0%, rgba(255, 84, 96, 0.09), transparent 62%),
     rgba(255, 255, 255, 0.028);
+}
+
+.rec-row.is-high {
+  border-color: rgba(255, 84, 96, 0.4);
+  background:
+    radial-gradient(110% 120% at 100% 0%, rgba(255, 84, 96, 0.14), transparent 64%),
+    rgba(255, 255, 255, 0.03);
+}
+
+.rec-row.is-high .rec-rank {
+  border-color: rgba(255, 84, 96, 0.5);
+  background: rgba(255, 84, 96, 0.2);
+  color: #ffd0d3;
+}
+
+.rec-row .salient-box {
+  margin-top: 6px;
 }
 
 .rec-rank {

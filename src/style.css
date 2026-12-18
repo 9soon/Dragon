@@ -3321,6 +3321,89 @@ strong {
   line-height: 1.7;
 }
 
+/* ---------------- 推荐显著点与推荐时间 ---------------- */
+
+.salient-box {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 5px 7px;
+  margin-top: 8px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid rgba(243, 199, 119, 0.34);
+  background: linear-gradient(100deg, rgba(243, 199, 119, 0.13), rgba(243, 199, 119, 0.03));
+  font-size: 12px;
+  line-height: 1.55;
+  color: #f4dfb6;
+}
+
+.salient-box--hot {
+  border-color: rgba(255, 84, 96, 0.36);
+  background: linear-gradient(100deg, rgba(255, 84, 96, 0.14), rgba(255, 84, 96, 0.03));
+  color: #ffd4d7;
+}
+
+.salient-tag {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--gold);
+  color: #23180a;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+
+.salient-box--hot .salient-tag,
+.salient-tag--hot {
+  background: var(--up);
+  color: #fff;
+}
+
+.salient-text {
+  flex: 1 1 140px;
+  min-width: 0;
+  font-weight: 600;
+}
+
+.salient-box--banner .salient-text {
+  flex-basis: 100%;
+}
+
+.time-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(243, 199, 119, 0.42);
+  background: rgba(243, 199, 119, 0.15);
+  color: #ffdd9f;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.time-pill--hot {
+  border-color: rgba(255, 84, 96, 0.46);
+  background: rgba(255, 84, 96, 0.17);
+  color: #ffbcc0;
+}
+
+.time-pill--dim {
+  border-color: var(--line-strong);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--muted);
+}
+
 /* ---------------- Responsive ---------------- */
 
 @media (max-width: 385px) {

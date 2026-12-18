@@ -600,7 +600,9 @@ async function buildDashboard() {
       tradableBoard: item.tradableBoard !== false,
       why: (item.why || item.reasons || []).slice(0, 4),
       risks: (item.risks || []).slice(0, 2),
-      tags: (item.tags || []).slice(0, 4)
+      tags: (item.tags || []).slice(0, 4),
+      recommendAt: item.recommendAt || '',
+      recommendTime: item.recommendTime || ''
     })
     dashboard.overnightBrief = {
       status: overnight.status,

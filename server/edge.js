@@ -3689,7 +3689,12 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
   )
   const primaryStrong = strong.filter((x) => !x.tailScan)
   /* 竞价强势板块：9:20 锁单后即统计，同板块 ≥2 只核心贴板；页面横幅与预警标注共用 */
-  const sectorStrong = buildSectorStrong(primaryStrong, { stage, sectorByKey })
+  const sectorStrong = buildSectorStrong(primaryStrong, {
+    stage,
+    sectorByKey,
+    tradeDate,
+    now
+  })
   const sectorStrongByKey = new Map(sectorStrong.map((s) => [s.sectorKey, s]))
   const annotateSectorSeal = (rows) =>
     (rows || []).map((r) => {
@@ -5052,10 +5057,11 @@ function sealCoreGroupsOf(items, sectorByKey) {
   return groups
 }
 
-function buildSectorStrong(items, { stage, sectorByKey } = {}) {
+function buildSectorStrong(items, { stage, sectorByKey, tradeDate, now } = {}) {
   const stageKey = (stage && stage.key) || 'off'
   /* 试撮可撤单，不把 9:15–9:20 的挂单当成板块强度 */
   if (!['locked', 'final'].includes(stageKey)) return []
+  const stamp = now || beijingNow()
   const groups = sealCoreGroupsOf(items, sectorByKey)
   return Array.from(groups.values())
     .filter((g) => g.cores.length >= SPILL_TRIGGER_CORES)
@@ -5067,27 +5073,32 @@ function buildSectorStrong(items, { stage, sectorByKey } = {}) {
           Math.max(...a.cores.map((x) => num(x.amount, 0)))
     )
     .slice(0, SPILL_MAX_SECTORS)
-    .map((g) => ({
-      sector: g.sector ? g.sector.name : g.key,
-      sectorKey: g.key,
-      boardCode: g.sector && g.sector.board ? g.sector.board.code : null,
-      sectorHeat: g.sector ? g.sector.heat : null,
-      sectorTodayCount: g.sector ? g.sector.todayCount : null,
-      sectorReady: !!(g.sector && g.sector.dataReady),
-      coreCount: g.cores.length,
-      cores: g.cores
-        .slice()
-        .sort((a, b) => num(b.amount, 0) - num(a.amount, 0))
-        .slice(0, 4)
-        .map((x) => ({
-          code: x.code,
-          name: x.name,
-          pct: x.pct,
-          amount: x.amount == null ? null : x.amount,
-          sealFund: x.sealFund == null ? null : x.sealFund,
-          firstSealLabel: x.firstSealLabel || '--:--'
-        }))
-    }))
+    .map((g) => {
+      const seen = alertFirstSeenOf(tradeDate, `sector:${g.key}`, stamp)
+      return {
+        sector: g.sector ? g.sector.name : g.key,
+        sectorKey: g.key,
+        boardCode: g.sector && g.sector.board ? g.sector.board.code : null,
+        sectorHeat: g.sector ? g.sector.heat : null,
+        sectorTodayCount: g.sector ? g.sector.todayCount : null,
+        sectorReady: !!(g.sector && g.sector.dataReady),
+        coreCount: g.cores.length,
+        recommendAt: seen.at,
+        recommendTime: seen.time,
+        cores: g.cores
+          .slice()
+          .sort((a, b) => num(b.amount, 0) - num(a.amount, 0))
+          .slice(0, 4)
+          .map((x) => ({
+            code: x.code,
+            name: x.name,
+            pct: x.pct,
+            amount: x.amount == null ? null : x.amount,
+            sealFund: x.sealFund == null ? null : x.sealFund,
+            firstSealLabel: x.firstSealLabel || '--:--'
+          }))
+      }
+    })
 }
 
 async function buildSpillBoard(
@@ -5163,6 +5174,7 @@ async function buildSpillBoard(
         sealFund: x.sealFund == null ? null : x.sealFund,
         firstSealLabel: x.firstSealLabel || '--:--'
       }))
+    const triggerSeen = alertFirstSeenOf(tradeDate, `sector:${group.key}`, stamp)
     triggerRows.push({
       sector: group.sector ? group.sector.name : group.key,
       sectorKey: group.key,
@@ -5171,6 +5183,8 @@ async function buildSpillBoard(
       sectorTodayCount: group.sector ? group.sector.todayCount : null,
       sectorReady: !!(group.sector && group.sector.dataReady),
       coreCount: group.cores.length,
+      recommendAt: triggerSeen.at,
+      recommendTime: triggerSeen.time,
       cores: coreRows
     })
     const triggerRow = triggerRows[triggerRows.length - 1]
@@ -5625,6 +5639,54 @@ function overnightMode(market) {
   return { key: 'preview', label: '盘中预演', note: '收盘前数据仍会变化，本页只作预演；15:00 后重新生成才可作为隔夜计划。' }
 }
 
+/* 隔夜首次入选时间：按 交易日 + 口径(preview/final) + 赛道 + 代码 落盘；
+ * 刷新或重启不改写第一次出现的时间，只保留最近 3 个交易日 */
+const OVERNIGHT_FIRST_SEEN_FILE = path.join(
+  __dirname,
+  '..',
+  '.cache',
+  'overnight-first-seen.json'
+)
+let overnightFirstSeenCache = null
+
+function overnightFirstSeenStore() {
+  if (overnightFirstSeenCache) return overnightFirstSeenCache
+  try {
+    const raw = JSON.parse(fs.readFileSync(OVERNIGHT_FIRST_SEEN_FILE, 'utf8'))
+    overnightFirstSeenCache = raw && typeof raw === 'object' ? raw : {}
+  } catch (err) {
+    overnightFirstSeenCache = {}
+  }
+  return overnightFirstSeenCache
+}
+
+function overnightFirstSeenOf(tradeDate, lane, code, now) {
+  const at = new Date().toISOString()
+  if (!code) return { at, time: hhmm(now) }
+  const store = overnightFirstSeenStore()
+  const day = tradeDate || dateStamp(now)
+  const key = `${day}:${lane}:${code}`
+  let hit = store[key]
+  if (!hit) {
+    hit = { at, time: hhmm(now) }
+    store[key] = hit
+    const days = Array.from(new Set(Object.keys(store).map((k) => k.slice(0, 8)))).sort()
+    while (days.length > 3) {
+      const drop = days.shift()
+      for (const k of Object.keys(store)) {
+        if (k.startsWith(`${drop}:`)) delete store[k]
+      }
+    }
+    try {
+      fs.mkdirSync(path.dirname(OVERNIGHT_FIRST_SEEN_FILE), { recursive: true })
+      fs.writeFileSync(OVERNIGHT_FIRST_SEEN_FILE, JSON.stringify(store), 'utf8')
+    } catch (err) {
+      /* 写盘失败不影响计划生成 */
+    }
+  }
+  return hit
+}
+
 function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
   const OVERNIGHT_TOP_N = 3
   const market = marketStatus(now)
@@ -5870,6 +5932,18 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
         b.nodeScore - a.nodeScore
     )
 
+  /* 时间口径：盘前/盘后共用 final 首次入选时间；盘中预演单独记 preview */
+  const firstSeenLane = mode.key === 'preview' ? 'preview' : 'final'
+  const stamped = (lane) => (item) => {
+    const seen = overnightFirstSeenOf(
+      dashboard.tradeDate,
+      `${firstSeenLane}:${lane}`,
+      item.code,
+      now
+    )
+    return { ...item, recommendAt: seen.at, recommendTime: seen.time }
+  }
+
   /* 盘后复盘口径：只留硬条件通过且今日可成交的最强 3 只，按隔夜分排序；
    * 今日一字 / 秒板不进三强，避免再出现“推了但买不到”。 */
   const recommendations = allItems
@@ -5881,14 +5955,17 @@ function buildOvernight({ dashboard, profile = null, now = beijingNow() }) {
         b.nodeScore - a.nodeScore
     )
     .slice(0, OVERNIGHT_TOP_N)
+    .map(stamped('rec'))
   const preparation = allItems
     .filter((x) => x.prepScore >= 40)
     .slice(0, 5)
     .map((x, i) => ({ ...x, rank: i + 1 }))
+    .map(stamped('prep'))
   const watchlist = allItems
     .filter((x) => !x.acceptable && !preparation.some((p) => p.code === x.code))
     .slice(0, 8)
     .map((x, i) => ({ ...x, rank: i + 1 }))
+    .map(stamped('watch'))
   /* T+1 早封 1–2 板：独立观察口径，不占严格三强名额；台账单独验证 */
   const t1Watch =
     (dashboard.review &&

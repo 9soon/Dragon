@@ -8,6 +8,7 @@ import { catalystType, isCatalystValid, useCatalysts } from '../lib/catalysts'
 import { currentRecommendations, ingestRecommendations, pastRecommendations } from '../lib/alerts'
 import { openCatalyst, toast, ui } from '../lib/ui'
 import { fmtCap, fmtMoney, fmtNum, fmtPct, fmtPrice, pctTone, timeLabel } from '../lib/format'
+import { alertSalient, overnightSalient, sectorSalient, spillSalient } from '../lib/highlight'
 
 const props = defineProps({
   dashboard: { type: Object, required: true }
@@ -334,6 +335,12 @@ const overnightRumorCount = computed(() =>
   ).length
 )
 const overnightExecutable = computed(() => overnightRecs.value.filter((c) => c.canExecute).length)
+const overnightTimeLabel = computed(() => {
+  const key = overnight.value && overnight.value.mode ? overnight.value.mode.key : ''
+  if (key === 'final') return '推荐'
+  if (key === 'preview') return '预演'
+  return '记录'
+})
 
 function modeClass(status) {
   if (status === 'empty' || status === 'defend') return 'mode--cold'
@@ -815,15 +822,26 @@ onBeforeUnmount(() => {
             <span v-if="auction.market && auction.market.now" class="ssb-clock mono">{{ auction.market.now }}</span>
           </header>
           <div class="ssb-list">
-            <div v-for="s in sectorStrong" :key="s.sectorKey || s.sector" class="ssb-row">
+            <div
+              v-for="(s, si) in sectorStrong"
+              :key="s.sectorKey || s.sector"
+              class="ssb-row"
+              :class="{ 'is-top': si === 0 }"
+            >
               <div class="ssb-row-top">
                 <b>{{ s.sector }}</b>
+                <span v-if="si === 0" class="chip chip--red">最强板块</span>
+                <span v-if="s.recommendTime" class="time-pill">标记 {{ s.recommendTime }}</span>
                 <span class="chip chip--gold">{{ s.coreCount }} 只核心贴板</span>
                 <span v-if="s.sectorReady" class="chip chip--dim">板块三关</span>
                 <span v-else-if="s.sectorTodayCount != null" class="chip chip--dim">板块涨停 {{ s.sectorTodayCount }} 家</span>
                 <span v-if="spillPeersOf(s.sectorKey).length" class="chip chip--blue">
                   溢出观察 {{ spillPeersOf(s.sectorKey).length }} 只
                 </span>
+              </div>
+              <div v-if="sectorSalient(s)" class="salient-box ssb-salient">
+                <span class="salient-tag">显著点</span>
+                <span class="salient-text">{{ sectorSalient(s) }}</span>
               </div>
               <p class="ssb-cores">
                 <template v-for="(c, ci) in s.cores" :key="c.code">
@@ -866,6 +884,7 @@ onBeforeUnmount(() => {
             <div v-for="t in spillTriggers" :key="t.sectorKey || t.sector" class="spill-trigger">
               <div class="spill-trigger-top">
                 <b>{{ t.sector }}</b>
+                <span v-if="t.recommendTime" class="time-pill">标记 {{ t.recommendTime }}</span>
                 <span class="chip chip--gold">{{ t.coreCount }} 只核心贴板</span>
                 <span class="chip" :class="t.sectorReady ? 'chip--dim' : 'chip--warn'">
                   {{ t.sectorReady ? '板块三关' : `板块涨停 ${t.sectorTodayCount == null ? '--' : t.sectorTodayCount} 家` }}
@@ -912,9 +931,15 @@ onBeforeUnmount(() => {
               </div>
 
               <div class="chip-row">
+                <span v-if="s.recommendTime" class="time-pill">标记 {{ s.recommendTime }}</span>
                 <span class="chip chip--blue">观察层 · 非三关</span>
                 <span class="chip chip--gold">同板块 {{ s.spillCoreCount }} 只核心一字</span>
                 <span v-for="tag in s.tags" :key="tag" class="tag">{{ tag }}</span>
+              </div>
+
+              <div v-if="spillSalient(s)" class="salient-box">
+                <span class="salient-tag">显著点</span>
+                <span class="salient-text">{{ spillSalient(s) }}</span>
               </div>
 
               <div class="metric-grid metric-grid--tail">
@@ -943,17 +968,14 @@ onBeforeUnmount(() => {
               </div>
 
               <div class="ac-lines">
-                <p v-for="line in (s.reasons || []).slice(0, 3)" :key="line"><span>·</span>{{ line }}</p>
+                <p v-for="line in (s.reasons || []).slice(spillSalient(s) ? 1 : 0, 3)" :key="line"><span>·</span>{{ line }}</p>
               </div>
               <div v-if="s.risks && s.risks.length" class="ac-risks">
                 <p v-for="line in s.risks.slice(0, 3)" :key="line">! {{ line }}</p>
               </div>
 
               <div class="ac-foot">
-                <span class="tail-time mono">
-                  <template v-if="s.recommendTime">标记 {{ s.recommendTime }} · </template>
-                  只看承接，不追高
-                </span>
+                <span class="tail-time mono">只看承接，不追高</span>
               </div>
             </article>
           </div>
@@ -1119,7 +1141,7 @@ onBeforeUnmount(() => {
           v-for="(c, idx) in visibleAuction"
           :key="c.code"
           class="ac-card"
-          :class="{ 'is-actionable': c.actionable, 'is-preview': !auction.active }"
+          :class="{ 'is-actionable': c.actionable, 'is-preview': !auction.active, 'is-rec': !!c.rec, 'is-rec-high': !!(c.rec && c.rec.confidence === 'high') }"
           :data-alert-code="c.code"
         >
           <div class="ac-top">
@@ -1147,6 +1169,21 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <div
+            v-if="c.rec"
+            class="salient-box salient-box--banner ac-rec-banner"
+            :class="{ 'salient-box--hot': c.rec.confidence === 'high' }"
+          >
+            <span class="salient-tag">显著点</span>
+            <span
+              class="time-pill"
+              :class="{ 'time-pill--hot': c.rec.confidence === 'high' }"
+            >推荐 {{ c.rec.recommendTime || '--:--:--' }}</span>
+            <span class="salient-text">
+              {{ alertSalient(c.rec) || (c.rec.confidence === 'high' ? '高置信推荐' : '预警推荐') }}
+            </span>
+          </div>
+
           <div class="chip-row">
             <span class="chip" :class="statusChipClass(c)">{{ c.displayLabel }}</span>
             <span class="chip" :class="catChipClass(c.cat)">{{ c.cat.label }}</span>
@@ -1154,7 +1191,7 @@ onBeforeUnmount(() => {
               v-if="c.rec"
               class="chip"
               :class="c.rec.confidence === 'high' ? 'chip--red' : 'chip--gold'"
-            >{{ c.rec.confidence === 'high' ? '高置信' : '预警推荐' }} {{ c.rec.recommendTime }}</span>
+            >{{ c.rec.confidence === 'high' ? '高置信推荐' : '预警推荐' }}</span>
             <span
               v-if="c.nuclearLevel && c.nuclearLevel !== 'low'"
               class="chip"
@@ -1418,9 +1455,23 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="chip-row">
+              <span
+                v-if="c.recommendTime"
+                class="time-pill"
+                :class="{ 'time-pill--hot': c.canExecute }"
+              >{{ overnightTimeLabel }} {{ c.recommendTime }}</span>
               <span class="chip" :class="statusChipClass(c)">{{ c.displayLabel }}</span>
               <span class="chip" :class="catChipClass(c.cat)">{{ c.cat.label }}</span>
               <span v-for="tag in c.tags" :key="tag" class="tag">{{ tag }}</span>
+            </div>
+
+            <div
+              v-if="overnightSalient(c)"
+              class="salient-box"
+              :class="{ 'salient-box--hot': c.canExecute }"
+            >
+              <span class="salient-tag">显著点</span>
+              <span class="salient-text">{{ overnightSalient(c) }}</span>
             </div>
 
             <div class="price-band">
@@ -1559,9 +1610,15 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="chip-row">
+              <span v-if="c.recommendTime" class="time-pill">{{ overnightTimeLabel }} {{ c.recommendTime }}</span>
               <span class="chip" :class="statusChipClass(c)">{{ c.displayLabel }}</span>
               <span class="chip" :class="catChipClass(c.cat)">{{ c.cat.label }}</span>
               <span v-for="tag in c.tags" :key="tag" class="tag">{{ tag }}</span>
+            </div>
+
+            <div v-if="overnightSalient(c)" class="salient-box">
+              <span class="salient-tag">显著点</span>
+              <span class="salient-text">{{ overnightSalient(c) }}</span>
             </div>
 
             <div class="prep-metrics">
@@ -2304,6 +2361,20 @@ onBeforeUnmount(() => {
   background: linear-gradient(158deg, rgba(17, 23, 35, 0.9), rgba(9, 12, 19, 0.95));
 }
 
+.ac-card.is-rec {
+  border-color: rgba(243, 199, 119, 0.36);
+  box-shadow: inset 3px 0 0 rgba(243, 199, 119, 0.55), 0 10px 24px rgba(0, 0, 0, 0.2);
+}
+
+.ac-card.is-rec-high {
+  border-color: rgba(255, 84, 96, 0.4);
+  box-shadow: inset 3px 0 0 rgba(255, 84, 96, 0.6), 0 10px 24px rgba(0, 0, 0, 0.2);
+}
+
+.ac-rec-banner {
+  margin-top: 9px;
+}
+
 /* ---------- tail expectation ---------- */
 
 .tail-section {
@@ -2507,6 +2578,20 @@ onBeforeUnmount(() => {
   border-radius: 10px;
   border: 1px solid rgba(96, 165, 250, 0.22);
   background: rgba(96, 165, 250, 0.05);
+}
+
+.ssb-row.is-top {
+  border-color: rgba(255, 84, 96, 0.42);
+  background:
+    radial-gradient(110% 130% at 100% 0%, rgba(255, 84, 96, 0.13), transparent 62%),
+    rgba(96, 165, 250, 0.05);
+  box-shadow: inset 3px 0 0 rgba(255, 84, 96, 0.6);
+}
+
+.ssb-row .ssb-salient {
+  margin-top: 6px;
+  padding: 5px 8px;
+  font-size: 11.5px;
 }
 
 .ssb-row-top {

@@ -5,6 +5,7 @@ import MarketIndex from '../components/MarketIndex.vue'
 import MarketMood from '../components/MarketMood.vue'
 import SectorCard from '../components/SectorCard.vue'
 import { useCatalysts } from '../lib/catalysts'
+import { overnightSalient } from '../lib/highlight'
 
 const props = defineProps({
   dashboard: { type: Object, required: true },
@@ -20,6 +21,12 @@ const overnightShown = computed(() =>
   overnightRecs.value.length ? overnightRecs.value : overnightPrep.value
 )
 const overnightStrict = computed(() => overnightRecs.value.length > 0)
+const overnightTimeLabel = computed(() => {
+  const key = overnight.value && overnight.value.mode ? overnight.value.mode.key : ''
+  if (key === 'final') return '推荐'
+  if (key === 'preview') return '预演'
+  return '记录'
+})
 
 const sectors = computed(() => props.dashboard.sectors || {})
 const marketIndex = computed(
@@ -149,11 +156,17 @@ const rankedThemes = computed(() =>
             v-for="item in overnightShown"
             :key="item.code"
             class="overnight-row"
+            :class="{ 'is-strict': item.acceptable }"
           >
             <div class="or-head">
               <div class="or-name">
                 <b>{{ item.name }}</b>
                 <span class="mono dim">{{ item.code }}</span>
+                <span
+                  v-if="item.recommendTime"
+                  class="time-pill"
+                  :class="{ 'time-pill--hot': item.acceptable }"
+                >{{ overnightTimeLabel }} {{ item.recommendTime }}</span>
               </div>
               <div class="or-score">
                 <b>{{ item.prepScore != null ? item.prepScore : item.score }}</b>
@@ -161,6 +174,9 @@ const rankedThemes = computed(() =>
               </div>
             </div>
             <div class="or-meta">
+              <span class="chip" :class="item.acceptable ? 'chip--red' : 'chip--gold'">
+                {{ item.acceptable ? '强势推荐' : '预备 · 观察' }}
+              </span>
               <span class="chip chip--dim">{{ item.sector || '未分类' }}</span>
               <span class="chip chip--gold">{{ item.lbc }} 板</span>
               <span v-if="item.weakLabel" class="chip chip--blue">{{ item.weakLabel }}</span>
@@ -174,13 +190,19 @@ const rankedThemes = computed(() =>
                 class="chip"
                 :class="item.nodeTone === 'hot' ? 'chip--red' : item.nodeTone === 'risk' ? 'chip--warn' : 'chip--dim'"
               >{{ item.nodeLabel }} {{ item.nodeScore }}</span>
-              <span v-if="item.acceptable" class="chip chip--green">严格候选</span>
-              <span v-else class="chip chip--dim">观察</span>
             </div>
             <div class="or-price">
               <span>收盘 <b class="mono">{{ item.close == null ? '--' : item.close }}</b></span>
               <span>涨停价 <b class="mono gold">{{ item.limitUp == null ? '--' : item.limitUp }}</b></span>
               <span class="dim">{{ item.boardRule }}</span>
+            </div>
+            <div
+              v-if="overnightSalient(item)"
+              class="salient-box"
+              :class="{ 'salient-box--hot': item.acceptable }"
+            >
+              <span class="salient-tag">显著点</span>
+              <span class="salient-text">{{ overnightSalient(item) }}</span>
             </div>
             <p v-if="item.why && item.why.length" class="or-why">{{ item.why[0] }}</p>
             <p v-if="item.nodeWhy" class="or-node">
@@ -640,7 +662,23 @@ const rankedThemes = computed(() =>
   border-bottom: 1px dashed rgba(255, 255, 255, 0.055);
 }
 
-.overnight-row:last-child {
+.overnight-row.is-strict {
+  margin: 0 -8px;
+  padding: 10px 8px 9px;
+  border-radius: 11px;
+  border: 1px solid rgba(255, 84, 96, 0.34);
+  border-bottom: 1px solid rgba(255, 84, 96, 0.34);
+  background:
+    radial-gradient(110% 130% at 100% 0%, rgba(255, 84, 96, 0.1), transparent 62%),
+    rgba(255, 255, 255, 0.02);
+  box-shadow: inset 3px 0 0 rgba(255, 84, 96, 0.55);
+}
+
+.overnight-row .salient-box {
+  margin-top: 7px;
+}
+
+.overnight-row:not(.is-strict):last-child {
   border-bottom: 0;
 }
 
