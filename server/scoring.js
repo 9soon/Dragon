@@ -249,6 +249,18 @@ function moneyEvidence({ sector, quotesByCode, prevPool }) {
   }
 }
 
+/* 板块强度排序：三关通过数 → 数据就绪 → 连板身位（最高板）→ 热度 → 涨停家数。
+ * 身位排在热度前：同关数、同就绪度下，最高板更高的方向压一头（3 板 > 2 板）。 */
+function sectorStrengthCmp(a, b) {
+  return (
+    (b.gatesPassed || 0) - (a.gatesPassed || 0) ||
+    Number(!!b.dataReady) - Number(!!a.dataReady) ||
+    (b.maxBoard || 0) - (a.maxBoard || 0) ||
+    (b.heat || 0) - (a.heat || 0) ||
+    (b.todayCount || 0) - (a.todayCount || 0)
+  )
+}
+
 function buildSectors({ pool, prevPool, boards, flowMap, tradeDate, weakMap = null }) {
   const groups = groupPools(pool)
   const prevGroups = groupPools(prevPool)
@@ -444,17 +456,10 @@ function buildSectors({ pool, prevPool, boards, flowMap, tradeDate, weakMap = nu
 
   all.sort((a, b) => b.heat - a.heat || b.todayCount - a.todayCount)
 
-  /* 强度排序：先看三关通过数，再看热度 / 高度 / 家数；最强的排最前 */
-  const strengthCmp = (a, b) =>
-    b.gatesPassed - a.gatesPassed ||
-    Number(b.dataReady) - Number(a.dataReady) ||
-    b.heat - a.heat ||
-    b.maxBoard - a.maxBoard ||
-    b.todayCount - a.todayCount
   const mainCandidates = all
     .filter((s) => s.group === 'main')
     .slice()
-    .sort(strengthCmp)
+    .sort(sectorStrengthCmp)
     .slice(0, 5)
   /* 新起题材只做观察，按热度排序，不参与强度排序 */
   const newThemes = all.filter((s) => s.group === 'new').slice(0, 5)
@@ -548,16 +553,10 @@ function applySectorEvidence(sectorData, { quotesByCode, prevPool }) {
     sector.missing = missing
   }
   sectorData.all.sort((a, b) => b.heat - a.heat || b.todayCount - a.todayCount)
-  const strengthCmp = (a, b) =>
-    b.gatesPassed - a.gatesPassed ||
-    Number(b.dataReady) - Number(a.dataReady) ||
-    b.heat - a.heat ||
-    b.maxBoard - a.maxBoard ||
-    b.todayCount - a.todayCount
   sectorData.mainCandidates = sectorData.all
     .filter((s) => s.group === 'main')
     .slice()
-    .sort(strengthCmp)
+    .sort(sectorStrengthCmp)
     .slice(0, 5)
   sectorData.newThemes = sectorData.all
     .filter((s) => s.group === 'new')

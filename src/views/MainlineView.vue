@@ -87,8 +87,8 @@ function byStrength(a, b) {
   return (
     strengthOf(b) - strengthOf(a) ||
     Number(b.dataReady) - Number(a.dataReady) ||
-    (b.heat || 0) - (a.heat || 0) ||
     (b.maxBoard || 0) - (a.maxBoard || 0) ||
+    (b.heat || 0) - (a.heat || 0) ||
     (b.todayCount || 0) - (a.todayCount || 0)
   )
 }
@@ -425,7 +425,7 @@ const rankedThemes = computed(() =>
         <span v-if="verifiedCount" class="chip chip--green" style="margin-left: auto">已核验催化 {{ verifiedCount }}</span>
       </header>
       <p class="section-note">
-        排序依次看：三关通过数 → 热度 → 连板高度。强度第一的单独置顶，其余方向收起；三关未全过只做观察。
+        排序依次看：三关通过数 → 连板身位（最高板，高者压一头）→ 热度。强度第一的单独置顶，其余方向收起；三关未全过只做观察。
       </p>
 
       <div v-if="!rankedCandidates.length" class="empty-view">
