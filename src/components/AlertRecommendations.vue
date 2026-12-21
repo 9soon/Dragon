@@ -87,7 +87,7 @@ function isHotScore(score) {
             </span>
           </div>
           <div class="rec-trend">
-            <MiniTrend :code="r.code" :width="144" :height="38" />
+            <MiniTrend :code="r.code" :height="44" />
           </div>
           <div class="rec-line">
             <span>{{ r.sector }}</span>
@@ -261,8 +261,7 @@ function isHotScore(score) {
 }
 
 .rec-trend {
-  margin-top: 5px;
-  display: flex;
+  margin-top: 6px;
 }
 
 .rec-name {

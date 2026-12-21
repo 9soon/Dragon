@@ -1057,13 +1057,14 @@ onBeforeUnmount(() => {
                     <i v-if="t.boardRule">· {{ t.boardRule }}</i>
                   </div>
                 </div>
-                <div class="ac-trend">
-                  <MiniTrend :code="t.code" :width="74" :height="30" />
-                </div>
                 <div class="ac-ring">
                   <ScoreRing :value="t.score" :size="52" :stroke="4" />
                   <small>预期分</small>
                 </div>
+              </div>
+
+              <div class="ac-trend">
+                <MiniTrend :code="t.code" :height="42" />
               </div>
 
               <div class="chip-row">
@@ -1192,9 +1193,6 @@ onBeforeUnmount(() => {
                 <i v-if="c.quoteTime">· 行情 {{ c.quoteTime }}</i>
               </div>
             </div>
-            <div class="ac-trend">
-              <MiniTrend :code="c.code" :width="76" :height="30" />
-            </div>
             <div class="ac-ring">
               <ScoreRing
                 :value="auctionActive ? c.score : (c.prepScore != null ? c.prepScore : c.fit.score)"
@@ -1203,6 +1201,10 @@ onBeforeUnmount(() => {
               />
               <small>{{ auctionRingLabel }}</small>
             </div>
+          </div>
+
+          <div class="ac-trend">
+            <MiniTrend :code="c.code" :height="42" />
           </div>
 
           <div
@@ -1484,13 +1486,14 @@ onBeforeUnmount(() => {
                   {{ c.sector }} · {{ c.lbc }} 板 · {{ c.boardRule }}
                 </div>
               </div>
-              <div class="on-trend">
-                <MiniTrend :code="c.code" :width="78" :height="30" />
-              </div>
               <div class="on-ring">
                 <ScoreRing :value="c.score" :size="54" :stroke="4" />
                 <small>隔夜分</small>
               </div>
+            </div>
+
+            <div class="on-trend">
+              <MiniTrend :code="c.code" :height="44" />
             </div>
 
             <div class="chip-row">
@@ -1634,13 +1637,14 @@ onBeforeUnmount(() => {
                   <template v-if="c.weakLabel"> · {{ c.weakLabel }}</template>
                 </div>
               </div>
-              <div class="prep-trend">
-                <MiniTrend :code="c.code" :width="72" :height="28" />
-              </div>
               <div class="prep-score">
                 <b>{{ c.prepScore }}</b>
                 <small>准备分</small>
               </div>
+            </div>
+
+            <div class="prep-trend">
+              <MiniTrend :code="c.code" :height="38" />
             </div>
 
             <div v-if="c.nodeLabel" class="prep-node" :class="`node-tone--${c.nodeTone || 'ok'}`">
@@ -2975,8 +2979,7 @@ onBeforeUnmount(() => {
 .ac-trend,
 .on-trend,
 .prep-trend {
-  flex: 0 0 auto;
-  padding-top: 1px;
+  margin-top: 8px;
 }
 
 .ac-ring small {

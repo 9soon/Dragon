@@ -981,6 +981,19 @@ function summarizeMiniTrend(secid, meta, parsed) {
       break
     }
   }
+  /* 最高 / 最低：实时字段与逐分钟极值取并集——备用源没有当日高低字段时，
+     也不能只拿最后一分钟充数；开盘同理，缺字段才用第一分钟兜底 */
+  let dayHigh = 0
+  let dayLow = Infinity
+  for (const x of parsed) {
+    const hi = x.h != null && x.h > 0 ? x.h : x.p
+    const lo = x.l != null && x.l > 0 ? x.l : x.p
+    if (hi > dayHigh) dayHigh = hi
+    if (lo < dayLow) dayLow = lo
+  }
+  const open = meta.open != null && meta.open > 0 ? meta.open : first.p
+  const high = Math.max(meta.high != null && meta.high > 0 ? meta.high : 0, dayHigh)
+  const low = Math.min(meta.low != null && meta.low > 0 ? meta.low : Infinity, dayLow)
   return {
     secid,
     code,
@@ -988,9 +1001,9 @@ function summarizeMiniTrend(secid, meta, parsed) {
     date,
     time: last.t,
     preClose: round(base, 3),
-    open: round(meta.open != null ? meta.open : first.p, 3),
-    high: round(meta.high != null ? meta.high : last.h, 3),
-    low: round(meta.low != null ? meta.low : last.l, 3),
+    open: round(open, 3),
+    high: round(high, 3),
+    low: round(low, 3),
     last: round(last.p, 3),
     avg: avg == null ? null : round(avg, 3),
     pct: base > 0 ? round((last.p / base - 1) * 100, 2) : null,

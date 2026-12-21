@@ -222,7 +222,7 @@ const rankedThemes = computed(() =>
               >{{ item.triggerProfile }} · {{ item.triggerCheck.verdictLabel }}</span>
             </div>
             <div class="or-trend">
-              <MiniTrend :code="item.code" :width="140" :height="38" />
+              <MiniTrend :code="item.code" :height="44" />
             </div>
             <div class="or-price">
               <span>收盘 <b class="mono">{{ item.close == null ? '--' : item.close }}</b></span>

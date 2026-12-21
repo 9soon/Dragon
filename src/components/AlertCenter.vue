@@ -441,13 +441,14 @@ function verify(item) {
             <i v-if="item.nodeLabel">· {{ item.nodeLabel }}</i>
           </div>
         </div>
-        <div v-if="showTrend(item)" class="ae-trend">
-          <MiniTrend :code="item.code" :width="76" :height="28" />
-        </div>
         <div class="ae-score">
           <b>{{ item.score }}</b>
           <small>{{ item.spill ? '溢出分' : '预警分' }}</small>
         </div>
+      </div>
+
+      <div v-if="showTrend(item)" class="ae-trend">
+        <MiniTrend :code="item.code" :height="40" />
       </div>
 
       <div class="ae-meta">
@@ -901,8 +902,7 @@ function verify(item) {
 }
 
 .ae-trend {
-  flex: 0 0 auto;
-  padding-top: 1px;
+  margin-top: 7px;
 }
 
 .ae-id {

@@ -105,7 +105,7 @@ const footHint = computed(() => {
     </div>
 
     <div class="pick-trend">
-      <MiniTrend :code="pick.code" :width="132" :height="36" />
+      <MiniTrend :code="pick.code" :height="48" />
     </div>
 
     <div
