@@ -48,6 +48,7 @@ const {
 const {
   buildAuction,
   buildAuctionAlerts,
+  buildAuctionBrief,
   auctionAnalysisIdle,
   replayAuctionAnalysis,
   tailBoardFromSnapshot,
@@ -811,6 +812,81 @@ function readSpillFinalSnapshot(tradeDate) {
   return payload
 }
 
+/* 首页「早盘竞价结果」：9:15–9:30 用共享竞价的实时分析；其余时段只回放当日 9:25 定稿快照，
+ * 快照缺失或旧版没记录竞价异动就明说，不事后补算，也不拿盘中数据冒充竞价 */
+function lastTradingStamp(now, back = 0) {
+  let stamp = dateStamp(now)
+  if (back) stamp = addDays(stamp, -back)
+  while (isWeekend(stamp)) stamp = addDays(stamp, -1)
+  return stamp
+}
+
+async function resolveAuctionBrief() {
+  const now = beijingNow()
+  const market = marketStatus(now)
+  const key = market.key
+  if (key === 'auction' || key === 'waiting') {
+    const au = await getSharedAuction()
+    const analysis =
+      au && au.auctionAnalysis
+        ? au.auctionAnalysis
+        : auctionAnalysisIdle(key === 'auction' ? 'locked' : 'final')
+    const tradeDate = (au && au.tradeDate) || lastTradingStamp(now)
+    return {
+      marketKey: key,
+      tradeDate,
+      tradeDateLabel: (au && au.tradeDateLabel) || weekLabel(tradeDate),
+      brief: buildAuctionBrief(analysis)
+    }
+  }
+  /* 盘前回放上一交易日；盘中 / 午间 / 盘后看当日（周末回退到周五） */
+  const tradeDate = key === 'preopen' ? lastTradingStamp(now, 1) : lastTradingStamp(now)
+  const dateLabel = weekLabel(tradeDate)
+  const intraday = key === 'morning' || key === 'afternoon' || key === 'lunch'
+  const snap = readSpillFinalSnapshot(tradeDate)
+  if (snap && snap.analysis) {
+    const replayed = replayAuctionAnalysis(snap.analysis, {
+      hh: '9:25',
+      intraday,
+      frozen: key === 'lunch',
+      dateLabel,
+      preopen: key === 'preopen'
+    })
+    if (replayed) {
+      return {
+        marketKey: key,
+        tradeDate,
+        tradeDateLabel: dateLabel,
+        brief: buildAuctionBrief(replayed)
+      }
+    }
+  }
+  let idle
+  if (key === 'preopen') {
+    idle = auctionAnalysisIdle(
+      'preopen',
+      snap
+        ? '竞价还没开始：上一交易日的 9:25 定稿快照未记录竞价异动，不事后补算；今日 9:20 锁单后开始统计。'
+        : '竞价还没开始：9:20 锁单后统计当日竞价异动，9:25 定稿后落快照；上一交易日没有可回放的 9:25 定稿快照。'
+    )
+  } else if (intraday) {
+    idle = auctionAnalysisIdle(
+      'intraday',
+      snap
+        ? '当日 9:25 定稿快照未记录竞价异动（旧版快照），不事后补算；下一交易日 9:20 起自动生成。'
+        : '当日 9:25 定稿快照缺失，不事后补算；下一交易日 9:20 起自动生成。'
+    )
+  } else {
+    idle = auctionAnalysisIdle(
+      'off',
+      snap
+        ? `${dateLabel} 的 9:25 定稿快照未记录竞价异动（旧版快照），不事后补算；下一交易日 9:20 锁单后自动生成。`
+        : `${dateLabel} 没有可回放的 9:25 定稿快照：不事后补算；下一交易日 9:20 锁单后开始统计。`
+    )
+  }
+  return { marketKey: key, tradeDate, tradeDateLabel: dateLabel, brief: buildAuctionBrief(idle) }
+}
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -989,10 +1065,11 @@ const server = http.createServer(async (req, res) => {
             const replayed =
               snap && snap.analysis
                 ? replayAuctionAnalysis(snap.analysis, {
-                    hh,
+                    hh: '9:25',
                     intraday: isLiveIntraday,
                     frozen: !!(data.stage && data.stage.frozen),
-                    dateLabel: data.tradeDateLabel || data.tradeDate || '上一交易日'
+                    dateLabel: data.tradeDateLabel || data.tradeDate || '上一交易日',
+                    preopen: !!(data.market && data.market.key === 'preopen')
                   })
                 : null
             if (replayed) {
@@ -1012,6 +1089,21 @@ const server = http.createServer(async (req, res) => {
         }
       }
       sendJson(res, 200, payload)
+      return
+    }
+
+    /* 首页「早盘竞价结果」摘要：只含竞价异动结论与方向封单榜，避免首页拉整份竞价页数据 */
+    if (pathname === '/api/auction-brief') {
+      const resolved = await resolveAuctionBrief()
+      sendJson(res, 200, {
+        ok: true,
+        at: Date.now(),
+        serverTime: hhmm(beijingNow()),
+        marketKey: resolved.marketKey,
+        tradeDate: resolved.tradeDate,
+        tradeDateLabel: resolved.tradeDateLabel,
+        brief: resolved.brief
+      })
       return
     }
 

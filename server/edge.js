@@ -3488,6 +3488,10 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
       sealFund != null && floatCap > 0
         ? round((sealFund / floatCap) * 100, 2)
         : round(c.sealRatio || 0, 2)
+    /* 竞价盘口封单：只认腾讯五档实时买一贴涨停的未成交额；
+       池子里的 c.sealFund / c.sealRatio 可能是昨日收盘封单，不能当成竞价封单 */
+    const bookSealFund =
+      q.sealed === true && q.sealFund != null && q.sealFund > 0 ? q.sealFund : null
     live.push({
       ...c,
       name: q.name || c.name,
@@ -3509,6 +3513,7 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
       bid1Vol: q.bid1Vol,
       sealFund,
       sealRatio,
+      bookSealFund,
       quoteSource: q.source || ''
     })
   }
@@ -3783,6 +3788,7 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
       floatCap: c.floatCap,
       sealRatio: round(c.sealRatio, 2),
       sealFund: c.sealFund == null ? null : c.sealFund,
+      bookSealFund: c.bookSealFund == null ? null : c.bookSealFund,
       sealed: sealedNow,
       bid1: c.bid1,
       bid1Vol: c.bid1Vol,
@@ -5320,6 +5326,8 @@ const AA_MIN_ANOMALIES = 2
 const AA_TOP_DIRECTIONS = 4
 const AA_TOP_STOCKS = 3
 const AA_TOP_LONERS = 3
+const AA_TOP_SEAL_RANK = 6
+const AA_TOP_SEAL_STOCKS = 6
 const AA_WEIGHTS = { limit: 0.4, gap: 0.25, money: 0.22, special: 0.13 }
 const AA_FORMULA =
   '异动分 = 竞价涨停 40% + 高开 25% + 资金 22% + 弱转强/昨板溢价 13%，各分项满分 100'
@@ -5377,6 +5385,11 @@ function auctionAnalysisIdle(stageKey, note) {
     counts: { ...AA_ZERO_COUNTS },
     directions: [],
     loners: [],
+    sealTotal: 0,
+    sealStockCount: 0,
+    sealGroupCount: 0,
+    sealRank: [],
+    sealRead: '',
     read: '',
     formula: AA_FORMULA,
     thresholds: aaThresholds(),
@@ -5387,9 +5400,12 @@ function auctionAnalysisIdle(stageKey, note) {
 /* 回放：把 9:25 定稿快照里的竞价异动改写成只读回顾，不重新计算 */
 function replayAuctionAnalysis(
   analysis,
-  { hh = '9:25', intraday = false, frozen = false, dateLabel = '' } = {}
+  { hh = '9:25', intraday = false, frozen = false, dateLabel = '', preopen = false } = {}
 ) {
   if (!analysis || !analysis.ready) return null
+  const nextText = preopen
+    ? '今日 9:20 锁单后重新统计当日竞价异动。'
+    : '下一交易日 9:20 锁单后重新统计当日竞价异动。'
   return {
     ...analysis,
     live: false,
@@ -5398,8 +5414,24 @@ function replayAuctionAnalysis(
     phaseLabel: `${hh} 定稿快照`,
     note: intraday
       ? `${hh} 定稿快照，盘中只读回顾：竞价强不等于开盘强，9:30 后承接才决定是否参与；本模块不改变严格三关与空仓结论。`
-      : `${hh} 定稿快照回顾（${dateLabel || '上一交易日'}）：竞价强不等于开盘强；下一交易日 9:20 锁单后重新统计当日竞价异动。`
+      : `${hh} 定稿快照回顾（${dateLabel || '上一交易日'}）：竞价强不等于开盘强；${nextText}`
   }
+}
+
+/* 竞价封单额：只认实时五档买一贴涨停的封单（bookSealFund），旧快照 / 昨日池封单不算 */
+function aaAuctionSeal(x) {
+  if (!x || x.bookSealFund == null) return null
+  const v = num(x.bookSealFund, null)
+  if (v == null || v <= 0) return null
+  return Math.round(v)
+}
+
+function aaSealText(v) {
+  if (v == null || !Number.isFinite(v)) return '--'
+  const abs = Math.abs(v)
+  if (abs >= 1e8) return `${(v / 1e8).toFixed(2)}亿`
+  if (abs >= 1e4) return `${Math.round(v / 1e4)}万`
+  return `${Math.round(v)}`
 }
 
 function aaPublicStock(s) {
@@ -5407,9 +5439,14 @@ function aaPublicStock(s) {
     code: s.code,
     name: s.name,
     industry: s.industry,
+    price: s.price == null ? null : s.price,
     pct: s.pct,
     amount: s.amount,
     amountRatio: s.amountRatio,
+    turnover: s.turnover == null ? null : s.turnover,
+    floatCap: s.floatCap == null ? null : s.floatCap,
+    sealFund: s.sealFund == null ? null : s.sealFund,
+    sealRatio: s.sealRatio == null ? null : s.sealRatio,
     limitOpen: s.limitOpen,
     burst: s.burst,
     weakToStrong: s.weakToStrong,
@@ -5493,13 +5530,26 @@ function buildAuctionAnalysis(
     const groupKey = industry === '未分类' ? null : isOther ? `other:${industry}` : cluster.key
     const groupLabel = industry === '未分类' ? '未分类' : isOther ? industry : cluster.label
 
+    /* 竞价封单只认“竞价涨停 + 五档买一贴涨停”：封单额 bookSealFund、封比 = 封单额 / 流通市值 */
+    const floatCap = x.floatCap != null ? num(x.floatCap, null) : null
+    const sealFund = limitOpen ? aaAuctionSeal(x) : null
+    const sealRatio =
+      sealFund != null && floatCap != null && floatCap > 0
+        ? round((sealFund / floatCap) * 100, 2)
+        : null
+
     rows.push({
       code: x.code,
       name: x.name || x.code,
       industry,
+      price: x.price == null ? null : num(x.price, null),
       pct: round(pct, 2),
       amount,
       amountRatio: amountRatio == null ? null : round(amountRatio, 2),
+      turnover: x.turnover == null ? null : round(num(x.turnover, 0), 2),
+      floatCap,
+      sealFund,
+      sealRatio,
       limitOpen,
       bigGap,
       midGap,
@@ -5516,6 +5566,10 @@ function buildAuctionAnalysis(
     })
   }
 
+  /* 样本内竞价封单合计：只汇总竞价涨停且五档给出封单额的个股（含单点与未分类，作为占比分母） */
+  const sealTotal = rows.reduce((a, m) => a + (m.sealFund != null ? m.sealFund : 0), 0)
+  const sealStockCount = rows.filter((m) => m.sealFund != null).length
+
   const groups = new Map()
   for (const s of rows) {
     if (!s.groupKey) continue
@@ -5531,12 +5585,15 @@ function buildAuctionAnalysis(
     groups.get(s.groupKey).members.push(s)
   }
 
+  const directionAll = []
   const qualified = []
   const qualifiedKeys = new Set()
   for (const g of groups.values()) {
     const members = g.members
     const anomalies = members.filter((m) => m.anomaly)
-    if (anomalies.length < AA_MIN_ANOMALIES) continue
+    if (!anomalies.length) continue
+    /* ≥2 只异动才算“成方向”；只有 1 只也统计封单，但 qualified=false，只进封单榜并标明单点 */
+    const isQualified = anomalies.length >= AA_MIN_ANOMALIES
     const limitCount = anomalies.filter((m) => m.limitOpen).length
     const coreCount = anomalies.filter((m) => m.isCore).length
     const bigGapCount = anomalies.filter((m) => m.bigGap).length
@@ -5551,6 +5608,45 @@ function buildAuctionAnalysis(
     const amountSum = anomalies.reduce((a, m) => a + num(m.amount, 0), 0)
     const maxAmount = Math.max(...anomalies.map((m) => num(m.amount, 0)), 0)
     const maxPct = Math.max(...anomalies.map((m) => num(m.pct, 0)))
+
+    /* 封单额度：方向内竞价涨停股的五档买一封单合计，只用于排序，不改异动分 */
+    const sealRows = anomalies
+      .filter((m) => m.sealFund != null)
+      .sort((a, b) => b.sealFund - a.sealFund)
+    const sealSum = sealRows.reduce((a, m) => a + num(m.sealFund, 0), 0)
+    const sealCount = sealRows.length
+    const maxSeal = sealCount ? sealRows[0].sealFund : 0
+    const sealRatioSum = round(sealRows.reduce((a, m) => a + num(m.sealRatio, 0), 0), 2)
+    const sealShare = sealTotal > 0 ? round((sealSum / sealTotal) * 100, 1) : null
+
+    /* 细分行业：同方向里再按行业拆一层，看封单落在哪个细分（如交运里的物流 / 铁路公路） */
+    const subMap = new Map()
+    for (const m of anomalies) {
+      if (!subMap.has(m.industry)) {
+        subMap.set(m.industry, {
+          name: m.industry,
+          anomalyCount: 0,
+          limitCount: 0,
+          sealCount: 0,
+          sealSum: 0,
+          maxSeal: 0
+        })
+      }
+      const sub = subMap.get(m.industry)
+      sub.anomalyCount += 1
+      if (m.limitOpen) sub.limitCount += 1
+      if (m.sealFund != null) {
+        sub.sealCount += 1
+        sub.sealSum += m.sealFund
+        if (m.sealFund > sub.maxSeal) sub.maxSeal = m.sealFund
+      }
+    }
+    const subs = Array.from(subMap.values()).sort(
+      (a, b) =>
+        b.sealSum - a.sealSum ||
+        b.anomalyCount - a.anomalyCount ||
+        (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+    )
 
     const limitPart = Math.min(100, limitCount * 50)
     const gapPart = Math.min(100, bigGapCount * 40 + midGapCount * 18)
@@ -5583,6 +5679,7 @@ function buildAuctionAnalysis(
     if (burstCount) tags.push(`竞价爆量 ×${burstCount}`)
     if (weakCount) tags.push(`水下弱转强 ×${weakCount}`)
     if (prevPremiumCount) tags.push(`昨板溢价 ×${prevPremiumCount}`)
+    if (sealSum > 0) tags.push(`封单 ${aaSealText(sealSum)}`)
 
     const briefParts = []
     if (limitCount) briefParts.push(`${limitCount} 只竞价涨停`)
@@ -5610,11 +5707,27 @@ function buildAuctionAnalysis(
       .slice(0, AA_TOP_STOCKS)
       .map(aaPublicStock)
 
-    qualified.push({
+    /* 封单明细：异动股按封单额从高到低（未封板的排在后面），封单榜展开时逐只列出 */
+    const sealStocks = anomalies
+      .slice()
+      .sort(
+        (a, b) =>
+          Number(b.sealFund != null) - Number(a.sealFund != null) ||
+          num(b.sealFund, 0) - num(a.sealFund, 0) ||
+          Number(b.limitOpen) - Number(a.limitOpen) ||
+          Number(b.weakToStrong) - Number(a.weakToStrong) ||
+          Number(b.bigGap) - Number(a.bigGap) ||
+          num(b.amount, 0) - num(a.amount, 0)
+      )
+      .slice(0, AA_TOP_SEAL_STOCKS)
+      .map(aaPublicStock)
+
+    const direction = {
       key: g.key,
       label: g.label,
       clusterKey: g.clusterKey,
       isOther: g.isOther,
+      qualified: isQualified,
       score,
       tags,
       brief,
@@ -5632,10 +5745,21 @@ function buildAuctionAnalysis(
       amountSum,
       maxAmount,
       maxPct: round(maxPct, 2),
+      sealSum,
+      sealCount,
+      sealRatioSum,
+      maxSeal,
+      sealShare,
+      subs,
       industries,
-      stocks
-    })
-    qualifiedKeys.add(g.key)
+      stocks,
+      sealStocks
+    }
+    directionAll.push(direction)
+    if (isQualified) {
+      qualified.push(direction)
+      qualifiedKeys.add(g.key)
+    }
   }
 
   qualified.sort(
@@ -5648,6 +5772,22 @@ function buildAuctionAnalysis(
   )
   const directionCount = qualified.length
   const directions = qualified.slice(0, AA_TOP_DIRECTIONS).map((d, i) => ({ ...d, rank: i + 1 }))
+
+  /* 封单榜：按方向竞价封单合计从高到低；不足 2 只的单点方向有封单也列，但 qualified=false 标明不成方向 */
+  const sealAll = directionAll
+    .filter((d) => d.sealSum > 0)
+    .slice()
+    .sort(
+      (a, b) =>
+        b.sealSum - a.sealSum ||
+        Number(b.qualified) - Number(a.qualified) ||
+        b.score - a.score ||
+        b.limitCount - a.limitCount ||
+        b.bigGapCount - a.bigGapCount ||
+        b.amountSum - a.amountSum ||
+        (a.label < b.label ? -1 : a.label > b.label ? 1 : 0)
+    )
+  const sealRank = sealAll.slice(0, AA_TOP_SEAL_RANK).map((d, i) => ({ ...d, rank: i + 1 }))
 
   /* 单点异动：所在方向异动不足 2 只，但个股本身够强（涨停开 / 高开≥5% / 水下弱转强 / 爆量且涨幅≥3%） */
   const lonerAll = rows.filter(
@@ -5681,6 +5821,24 @@ function buildAuctionAnalysis(
     read = '竞价没有成方向的异动：没有任何方向出现 ≥2 只异动个股，不硬凑，空仓也是结论。'
   }
 
+  let sealRead = ''
+  if (sealAll.length) {
+    const topSeal = sealAll[0]
+    const topStock = topSeal.sealStocks.find((s) => s.sealFund != null)
+    sealRead = `封单最厚：${topSeal.label}（竞价封单 ${aaSealText(topSeal.sealSum)}，占样本封单 ${topSeal.sealShare}%${
+      topStock ? `，${topStock.name} ${aaSealText(topStock.sealFund)} 居首` : ''
+    }）`
+    const secondSeal = sealAll[1]
+    if (secondSeal) {
+      sealRead += `；其次 ${secondSeal.label}（${aaSealText(secondSeal.sealSum)}，占 ${secondSeal.sealShare}%）`
+    }
+    sealRead += topSeal.qualified ? '。' : '。单点封单不成方向，只作记录。'
+  } else if (counts.limitOpen > 0) {
+    sealRead = `样本内 ${counts.limitOpen} 只竞价涨停，但盘口未返回封单额，封单榜暂无可排序数据。`
+  } else {
+    sealRead = '样本内没有竞价涨停封单，封单榜为空；看竞价异动方向（高开 / 爆量 / 弱转强）。'
+  }
+
   const phaseLabel = stageKey === 'locked' ? '9:20 锁单' : '9:25 定稿'
   const note =
     stageKey === 'locked'
@@ -5704,10 +5862,128 @@ function buildAuctionAnalysis(
     counts,
     directions,
     loners,
+    sealTotal: Math.round(sealTotal),
+    sealStockCount,
+    sealGroupCount: sealAll.length,
+    sealRank,
+    sealRead,
     read,
     formula: AA_FORMULA,
     thresholds: aaThresholds(),
     note
+  }
+}
+
+/* 首页「早盘竞价结果」摘要：只带结论、计数、方向封单榜与封单明细，不传整份竞价页数据。
+ * 旧版快照没有 sealRank / sealStocks 时 sealLegacy=true，方向照常回放，但明说封单未记录、不补算 */
+function aaBriefRankRow(d, i) {
+  return {
+    rank: d.rank != null ? d.rank : i + 1,
+    key: d.key,
+    label: d.label,
+    clusterKey: d.clusterKey,
+    isOther: !!d.isOther,
+    qualified: d.qualified !== false,
+    score: d.score == null ? null : d.score,
+    brief: d.brief || '',
+    tags: Array.isArray(d.tags) ? d.tags : [],
+    stockCount: d.stockCount == null ? 0 : d.stockCount,
+    anomalyCount: d.anomalyCount == null ? 0 : d.anomalyCount,
+    limitCount: d.limitCount == null ? 0 : d.limitCount,
+    bigGapCount: d.bigGapCount == null ? 0 : d.bigGapCount,
+    midGapCount: d.midGapCount == null ? 0 : d.midGapCount,
+    burstCount: d.burstCount == null ? 0 : d.burstCount,
+    weakCount: d.weakCount == null ? 0 : d.weakCount,
+    prevPremiumCount: d.prevPremiumCount == null ? 0 : d.prevPremiumCount,
+    amountSum: d.amountSum == null ? 0 : d.amountSum,
+    sealSum: d.sealSum == null ? null : d.sealSum,
+    sealCount: d.sealCount == null ? null : d.sealCount,
+    sealRatioSum: d.sealRatioSum == null ? null : d.sealRatioSum,
+    maxSeal: d.maxSeal == null ? null : d.maxSeal,
+    sealShare: d.sealShare == null ? null : d.sealShare,
+    sealStocks: Array.isArray(d.sealStocks) ? d.sealStocks : [],
+    subs: Array.isArray(d.subs) ? d.subs : [],
+    industries: Array.isArray(d.industries) ? d.industries : []
+  }
+}
+
+function buildAuctionBrief(analysis) {
+  if (!analysis || !analysis.ready) {
+    const idle = analysis || auctionAnalysisIdle('off')
+    return {
+      ready: false,
+      live: false,
+      snapshot: false,
+      frozen: false,
+      stageKey: idle.stageKey || 'off',
+      phaseLabel: idle.phaseLabel || '',
+      tradeDate: idle.tradeDate || null,
+      at: null,
+      time: idle.time || null,
+      sample: 0,
+      anomalies: 0,
+      directionCount: 0,
+      lonerCount: 0,
+      counts: { ...AA_ZERO_COUNTS, ...(idle.counts || {}) },
+      sealLegacy: false,
+      sealTotal: 0,
+      sealStockCount: 0,
+      sealGroupCount: 0,
+      sealRead: '',
+      sealRank: [],
+      read: '',
+      formula: idle.formula || AA_FORMULA,
+      thresholds: idle.thresholds || aaThresholds(),
+      note: idle.note || ''
+    }
+  }
+  const sealLegacy = !Array.isArray(analysis.sealRank)
+  let sealRank = []
+  if (!sealLegacy) {
+    sealRank = analysis.sealRank.slice(0, AA_TOP_SEAL_RANK).map(aaBriefRankRow)
+  } else if (Array.isArray(analysis.directions)) {
+    sealRank = analysis.directions.slice(0, AA_TOP_SEAL_RANK).map((d, i) =>
+      aaBriefRankRow(
+        {
+          ...d,
+          qualified: d.qualified !== false,
+          sealSum: null,
+          sealCount: null,
+          sealRatioSum: null,
+          maxSeal: null,
+          sealShare: null,
+          sealStocks: [],
+          subs: []
+        },
+        i
+      )
+    )
+  }
+  return {
+    ready: true,
+    live: !!analysis.live,
+    snapshot: !!analysis.snapshot,
+    frozen: !!analysis.frozen,
+    stageKey: analysis.stageKey || 'off',
+    phaseLabel: analysis.phaseLabel || '',
+    tradeDate: analysis.tradeDate || null,
+    at: analysis.at || null,
+    time: analysis.time || null,
+    sample: analysis.sample || 0,
+    anomalies: analysis.anomalies || 0,
+    directionCount: analysis.directionCount || 0,
+    lonerCount: analysis.lonerCount || 0,
+    counts: { ...AA_ZERO_COUNTS, ...(analysis.counts || {}) },
+    sealLegacy,
+    sealTotal: sealLegacy ? null : num(analysis.sealTotal, 0),
+    sealStockCount: sealLegacy ? null : num(analysis.sealStockCount, 0),
+    sealGroupCount: sealLegacy ? null : num(analysis.sealGroupCount, 0),
+    sealRead: sealLegacy ? '' : analysis.sealRead || '',
+    sealRank,
+    read: analysis.read || '',
+    formula: analysis.formula || AA_FORMULA,
+    thresholds: analysis.thresholds || aaThresholds(),
+    note: analysis.note || ''
   }
 }
 
@@ -6754,6 +7030,7 @@ module.exports = {
   buildSpillBoard,
   buildSectorStrong,
   buildAuctionAnalysis,
+  buildAuctionBrief,
   auctionAnalysisIdle,
   replayAuctionAnalysis,
   buildTailBoard,

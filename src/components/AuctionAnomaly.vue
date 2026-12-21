@@ -139,6 +139,10 @@ function tagClass(tag) {
             <p class="aa-facts">
               异动 {{ d.anomalyCount }} / 样本 {{ d.stockCount }} 只 · 行业 {{ d.industries.join(' / ') }}
               · 竞价额合计 {{ fmtMoney(d.amountSum, { sign: false }) }}
+              <template v-if="d.sealSum != null">
+                · 封单合计 {{ fmtMoney(d.sealSum, { sign: false }) }}
+                <template v-if="d.sealRatioSum != null">（封比 {{ d.sealRatioSum }}%）</template>
+              </template>
               <template v-if="d.prevPoolCount">
                 · 昨日涨停成员 {{ d.prevPoolCount }} 只，平均竞价 {{ fmtPct(d.poolAvgPct) }}
               </template>
@@ -149,11 +153,13 @@ function tagClass(tag) {
                 <div class="aa-stock-top">
                   <b>{{ s.name }}</b>
                   <span class="mono aa-code">{{ s.code }}</span>
+                  <span v-if="s.sealFund != null" class="mono aa-seal">封 {{ fmtMoney(s.sealFund, { sign: false }) }}</span>
                   <span class="mono aa-pct" :class="pctTone(s.pct)">{{ fmtPct(s.pct) }}</span>
                   <span class="mono aa-amt">{{ fmtMoney(s.amount, { sign: false }) }}</span>
                 </div>
                 <div class="aa-stock-sub">
                   <span v-if="s.industry" class="aa-ind">{{ s.industry }}</span>
+                  <span v-if="s.sealRatio != null" class="aa-tag aa-tag--gold">封比 {{ s.sealRatio }}%</span>
                   <span v-for="t in s.tags" :key="t" class="aa-tag" :class="tagClass(t)">{{ t }}</span>
                 </div>
               </div>
@@ -177,6 +183,7 @@ function tagClass(tag) {
             <b>{{ s.name }}</b>
             <span class="mono aa-code">{{ s.code }}</span>
             <span v-if="s.industry" class="aa-ind">{{ s.industry }}</span>
+            <span v-if="s.sealFund != null" class="mono aa-seal">封 {{ fmtMoney(s.sealFund, { sign: false }) }}</span>
             <span class="mono aa-pct" :class="pctTone(s.pct)">{{ fmtPct(s.pct) }}</span>
             <span class="mono aa-amt">{{ fmtMoney(s.amount, { sign: false }) }}</span>
           </div>
@@ -421,6 +428,12 @@ function tagClass(tag) {
   margin-left: auto;
   font-size: 13px;
   font-weight: 600;
+}
+
+.aa-seal {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--gold);
 }
 
 .aa-amt {

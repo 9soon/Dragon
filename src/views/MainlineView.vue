@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import GateBanner from '../components/GateBanner.vue'
 import MarketIndex from '../components/MarketIndex.vue'
 import MarketMood from '../components/MarketMood.vue'
+import AuctionBrief from '../components/AuctionBrief.vue'
 import SectorCard from '../components/SectorCard.vue'
 import MiniTrend from '../components/MiniTrend.vue'
 import { useCatalysts } from '../lib/catalysts'
@@ -135,6 +136,11 @@ const rankedThemes = computed(() =>
     />
 
     <MarketMood :sentiment="dashboard.sentiment" />
+
+    <AuctionBrief
+      :market-key="(dashboard.market && dashboard.market.key) || 'closed'"
+      @open-edge="emit('open-edge')"
+    />
 
     <section v-if="overnight" class="section">
       <header class="section-head">

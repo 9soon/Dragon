@@ -68,6 +68,11 @@ export function getAuction() {
   return request('/api/auction', { timeout: 18000 })
 }
 
+/* 首页「早盘竞价结果」摘要：竞价异动结论 + 方向封单榜（只读快照 / 竞价窗口实时） */
+export function getAuctionBrief() {
+  return request('/api/auction-brief', { timeout: 12000 })
+}
+
 export function getAlerts() {
   return request('/api/alerts', { timeout: 12000 })
 }
