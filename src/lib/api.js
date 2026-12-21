@@ -73,6 +73,11 @@ export function getAuctionBrief() {
   return request('/api/auction-brief', { timeout: 12000 })
 }
 
+/* 打板页四栏（竞价 / 即将涨停 / 风向标 / 涨停）；entry=1 只取首页入口摘要 */
+export function getDaban({ entry = false } = {}) {
+  return request(`/api/daban${entry ? '?entry=1' : ''}`, { timeout: 20000 })
+}
+
 export function getAlerts() {
   return request('/api/alerts', { timeout: 12000 })
 }

@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import AppHeader from './components/AppHeader.vue'
 import TabBar from './components/TabBar.vue'
 import WarningBar from './components/WarningBar.vue'
@@ -13,6 +13,7 @@ import PicksView from './views/PicksView.vue'
 import EdgeView from './views/EdgeView.vue'
 import ReviewView from './views/ReviewView.vue'
 import StrategyView from './views/StrategyView.vue'
+import DabanView from './views/DabanView.vue'
 import { getDashboard, getQuotes, getAlerts } from './lib/api'
 import { ui, closeCatalyst, closePick, toast, openCatalyst } from './lib/ui'
 import {
@@ -49,6 +50,11 @@ const quoteAt = ref(0)
 const quoteRecvAt = ref(0)
 const polling = ref(false)
 const now = ref(new Date())
+/* 子页：打板（首页入口进入，隐藏顶部品牌栏，底部 TabBar 仍可一键回主页面） */
+const subpage = ref('')
+const dabanTab = ref('')
+const dabanSeq = ref(0)
+let homeScrollY = 0
 
 let dashTimer = null
 let quoteTimer = null
@@ -225,6 +231,29 @@ function viewAlertStock(alert) {
   active.value = 'edge'
 }
 
+function openDaban(tabKey) {
+  if (!subpage.value && typeof window !== 'undefined') homeScrollY = window.scrollY || 0
+  dabanTab.value = typeof tabKey === 'string' ? tabKey : ''
+  dabanSeq.value += 1
+  subpage.value = 'daban'
+  nextTick(() => window.scrollTo({ top: 0, behavior: 'auto' }))
+}
+
+function closeDaban() {
+  subpage.value = ''
+  nextTick(() => window.scrollTo({ top: homeScrollY || 0, behavior: 'auto' }))
+}
+
+function onTabPick(tab) {
+  const wasSub = !!subpage.value
+  if (wasSub) subpage.value = ''
+  if (active.value !== tab) {
+    active.value = tab
+  } else if (wasSub) {
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+}
+
 function openAlertCatalyst(alert) {
   if (!alert || !alert.sectorKey) return
   dismissAlert()
@@ -321,67 +350,79 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app-shell">
-    <AppHeader
-      :dashboard="dashboard"
-      :clock="clock"
-      :refreshing="refreshing"
-      :unread-alerts="unreadAlerts"
-      :alert-enabled="alertState.enabled"
-      @refresh="manualRefresh"
-      @open-alerts="openAlertCenter"
-    />
+    <template v-if="!subpage">
+      <AppHeader
+        :dashboard="dashboard"
+        :clock="clock"
+        :refreshing="refreshing"
+        :unread-alerts="unreadAlerts"
+        :alert-enabled="alertState.enabled"
+        @refresh="manualRefresh"
+        @open-alerts="openAlertCenter"
+      />
 
-    <div v-if="staleBackend" class="stale-bar">
-      <span class="stale-ico">!</span>
-      <span class="stale-txt">
-        当前连接的是旧后端，缺少上证指数、竞价、隔夜等新接口，页面结果不可信。请改用
-        <a :href="currentUrl">{{ currentUrl }}</a> 打开。
-      </span>
-    </div>
-
-    <WarningBar :items="warnings" />
-
-    <main class="app-main">
-      <SkeletonView v-if="loading && !dashboard" />
-
-      <div v-else-if="error && !dashboard" class="view">
-        <div class="error-box">
-          <div class="glyph">断</div>
-          <h3>数据源暂时没有接通</h3>
-          <p>
-            {{ error }}<br />
-            请确认 API 服务已启动（npm run server），或稍后重试。
-          </p>
-          <button class="btn btn--gold" @click="manualRefresh">重新接入</button>
-        </div>
+      <div v-if="staleBackend" class="stale-bar">
+        <span class="stale-ico">!</span>
+        <span class="stale-txt">
+          当前连接的是旧后端，缺少上证指数、竞价、隔夜等新接口，页面结果不可信。请改用
+          <a :href="currentUrl">{{ currentUrl }}</a> 打开。
+        </span>
       </div>
 
-      <template v-else-if="dashboard">
-        <MainlineView
-          v-if="active === 'mainline'"
-          :dashboard="dashboard"
-          :index-quote="indexQuote"
-          @open-edge="active = 'edge'"
-        />
+      <WarningBar :items="warnings" />
+    </template>
 
-        <PicksView
-          v-else-if="active === 'picks'"
-          :dashboard="dashboard"
-          :quotes="quotes"
-          :quote-at="quoteAt"
-          :polling="polling"
-          :stale="quoteStale"
-        />
+    <main class="app-main" :class="{ 'app-main--flush': !!subpage }">
+      <DabanView
+        v-if="subpage === 'daban'"
+        :key="dabanSeq"
+        :initial-tab="dabanTab"
+        @close="closeDaban"
+      />
 
-        <EdgeView v-else-if="active === 'edge'" :dashboard="dashboard" />
+      <template v-else>
+        <SkeletonView v-if="loading && !dashboard" />
 
-        <ReviewView v-else-if="active === 'review'" :dashboard="dashboard" />
+        <div v-else-if="error && !dashboard" class="view">
+          <div class="error-box">
+            <div class="glyph">断</div>
+            <h3>数据源暂时没有接通</h3>
+            <p>
+              {{ error }}<br />
+              请确认 API 服务已启动（npm run server），或稍后重试。
+            </p>
+            <button class="btn btn--gold" @click="manualRefresh">重新接入</button>
+          </div>
+        </div>
 
-        <StrategyView v-else :dashboard="dashboard" />
+        <template v-else-if="dashboard">
+          <MainlineView
+            v-if="active === 'mainline'"
+            :dashboard="dashboard"
+            :index-quote="indexQuote"
+            @open-edge="active = 'edge'"
+            @open-daban="openDaban"
+          />
+
+          <PicksView
+            v-else-if="active === 'picks'"
+            :dashboard="dashboard"
+            :quotes="quotes"
+            :quote-at="quoteAt"
+            :polling="polling"
+            :stale="quoteStale"
+          />
+
+          <EdgeView v-else-if="active === 'edge'" :dashboard="dashboard" />
+
+          <ReviewView v-else-if="active === 'review'" :dashboard="dashboard" />
+
+          <StrategyView v-else :dashboard="dashboard" />
+        </template>
       </template>
     </main>
 
-    <TabBar v-model="active" />
+    <TabBar :model-value="active" @update:model-value="onTabPick" />
 
     <CatalystSheet :sector="ui.catalystSector" />
     <PickSheet :pick="ui.pick" :quote="ui.pick ? quotes[ui.pick.code] : null" />
@@ -409,6 +450,10 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.app-main--flush {
+  padding: 0;
+}
+
 .stale-bar {
   display: flex;
   align-items: flex-start;

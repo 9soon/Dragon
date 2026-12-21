@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import GateBanner from '../components/GateBanner.vue'
 import MarketIndex from '../components/MarketIndex.vue'
 import MarketMood from '../components/MarketMood.vue'
+import DabanEntry from '../components/DabanEntry.vue'
 import AuctionBrief from '../components/AuctionBrief.vue'
 import SectorCard from '../components/SectorCard.vue'
 import MiniTrend from '../components/MiniTrend.vue'
@@ -14,7 +15,7 @@ const props = defineProps({
   indexQuote: { type: Object, default: null }
 })
 
-const emit = defineEmits(['open-edge'])
+const emit = defineEmits(['open-edge', 'open-daban'])
 
 const overnight = computed(() => props.dashboard.overnightBrief || null)
 const overnightRecs = computed(() => (overnight.value && overnight.value.recommendations) || [])
@@ -136,6 +137,11 @@ const rankedThemes = computed(() =>
     />
 
     <MarketMood :sentiment="dashboard.sentiment" />
+
+    <DabanEntry
+      :market-key="(dashboard.market && dashboard.market.key) || 'closed'"
+      @open-daban="emit('open-daban', $event)"
+    />
 
     <AuctionBrief
       :market-key="(dashboard.market && dashboard.market.key) || 'closed'"

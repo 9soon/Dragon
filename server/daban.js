@@ -1,0 +1,901 @@
+'use strict'
+
+/**
+ * 打板模块（观察层）：参考开盘啦「打板」页的四栏结构，用公开行情做诚实口径版本。
+ *
+ *   竞价     涨停价 × 买一量，只认买一贴在涨停价的个股。
+ *            9:15–9:25 集合竞价的买一是虚拟撮合队列（9:20 前可撤单），9:25–9:30 才是定稿后的未成交买一；
+ *            9:30 后只回放当日 9:25 定稿快照，缺失就明说「未记录、不事后补算」。
+ *            公开行情拿不到开盘啦「涨停委买额」里的逐价委托明细（未在涨停价成交的那部分涨停价买单），
+ *            本模块不冒充那个数。
+ *   即将涨停 盘中距涨停 ≤2% 且尚未封板的贴板股；收盘后改看今日炸板池（曾涨停未封住）。
+ *   风向标   上一交易日 2 板以上高标今日表现：竞价涨幅（开盘价 vs 昨收，9:25 定稿价就是开盘价）、
+ *            现价、晋级（今日涨停池）/ 炸板（今日炸板池）/ 断板。
+ *   涨停     东财涨停池：封单额、封比、连板、首封、炸板次数、成交额、换手、板块；含双创 / 北交仅作统计。
+ *
+ * 落盘：.cache/daban/YYYYMMDD.json
+ *   { date, updatedAt, samples, max: { code: fund }, final: { capturedAt, hhmm, rows, vane } }
+ *   max 记录 9:20–9:25 锁单期到 9:25 定稿之间采样到的最大竞价封单，供下一交易日「昨最大」使用。
+ */
+
+const fs = require('fs')
+const path = require('path')
+const {
+  beijingNow,
+  dateStamp,
+  addDays,
+  isWeekend,
+  marketStatus,
+  hhmm,
+  round,
+  is20cmCode,
+  isBseCode
+} = require('./util')
+const {
+  getPool,
+  getLatestTradingPool,
+  getPrevTradingPool,
+  scanMarketLeaders,
+  tencentQuotes
+} = require('./eastmoney')
+
+const CACHE_DIR = path.join(__dirname, '..', '.cache')
+const DABAN_DIR = path.join(CACHE_DIR, 'daban')
+const SOON_MAX_GAP_PCT = 2
+const AUCTION_ROW_CAP = 40
+const VANE_CAP = 20
+const SOON_CAP = 20
+const ZB_CAP = 40
+
+function mmdd(stamp) {
+  if (!stamp || String(stamp).length !== 8) return ''
+  return `${String(stamp).slice(4, 6)}-${String(stamp).slice(6, 8)}`
+}
+
+/* 本周最后一个已开盘的交易日（周末回退到周五） */
+function lastTradingStamp(now, back = 0) {
+  let stamp = dateStamp(now)
+  if (back) stamp = addDays(stamp, -back)
+  while (isWeekend(stamp)) stamp = addDays(stamp, -1)
+  return stamp
+}
+
+function isMainBoard(code) {
+  const c = String(code || '')
+  return /^\d{6}$/.test(c) && !is20cmCode(c) && !isBseCode(c)
+}
+
+function isStName(name) {
+  return /ST|退/i.test(String(name || ''))
+}
+
+function secidOf(code, market) {
+  if (market === 0 || market === 1) return `${market}.${code}`
+  return `${/^6/.test(String(code)) ? 1 : 0}.${code}`
+}
+
+function sealLabel(v) {
+  const n = Number(v)
+  if (!Number.isFinite(n) || n <= 0) return '--:--'
+  const s = String(Math.round(n)).padStart(6, '0')
+  return `${s.slice(0, 2)}:${s.slice(2, 4)}`
+}
+
+function ratioOf(fund, floatCap) {
+  if (!(Number(fund) > 0) || !(Number(floatCap) > 0)) return null
+  return round((Number(fund) / Number(floatCap)) * 100, 2)
+}
+
+function lbcLabelOf(lbc, base) {
+  const n = Number(lbc) || 0
+  if (n <= 0) return ''
+  if (base === 'today') return n === 1 ? '首板' : `${n}板`
+  return `昨${n}板`
+}
+
+function boardTagOf(code) {
+  if (is20cmCode(code)) return '20cm'
+  if (isBseCode(code)) return '北交'
+  return ''
+}
+
+/* ---------------- 纯函数：把行情 / 涨停池转成各栏行 ---------------- */
+
+/**
+ * 竞价封单榜：只认「买一贴在涨停价」的个股，金额 = 涨停价 × 买一量 × 100（腾讯行情已算好 sealFund）。
+ * quotePhase 必须是 auction（9:15–9:25 虚拟撮合）或 auction-final（9:25–9:30 定稿买一）。
+ */
+function auctionRowsFromQuotes({ quotes, metaByCode, today, prevMaxByCode, onlyPhase = '' }) {
+  const rows = []
+  for (const q of quotes || []) {
+    if (!q || !q.code || q.quoteDate !== today) continue
+    const ph = String(q.quotePhase || '')
+    if (onlyPhase) {
+      if (ph !== onlyPhase) continue
+    } else if (ph !== 'auction' && ph !== 'auction-final') continue
+    if (!isMainBoard(q.code) || isStName(q.name)) continue
+    const fund = Number(q.sealFund)
+    if (q.sealed !== true || !(fund > 0)) continue
+    if (q.bid1 == null || q.limitUp == null || Math.abs(Number(q.bid1) - Number(q.limitUp)) >= 0.005) continue
+    const meta = (metaByCode && metaByCode.get(q.code)) || {}
+    const floatCap = Number(q.floatCap) > 0 ? Number(q.floatCap) : null
+    rows.push({
+      code: q.code,
+      secid: q.secid || secidOf(q.code),
+      name: q.name,
+      fund,
+      ratio: ratioOf(fund, floatCap),
+      pct: q.pct != null ? round(Number(q.pct), 2) : null,
+      price: q.price != null ? round(Number(q.price), 2) : null,
+      limitUp: q.limitUp != null ? round(Number(q.limitUp), 2) : null,
+      bid1Vol: q.bid1Vol != null ? Math.round(Number(q.bid1Vol)) : null,
+      floatCap,
+      lbc: Number(meta.lbc) || 0,
+      lbcBase: meta.lbcBase || '',
+      lbcLabel: lbcLabelOf(meta.lbc, meta.lbcBase),
+      sector: meta.sector || meta.industry || '',
+      prevMax: prevMaxByCode && prevMaxByCode[q.code] > 0 ? prevMaxByCode[q.code] : null,
+      quoteTime: q.quoteTime || ''
+    })
+  }
+  rows.sort((a, b) => b.fund - a.fund || (b.pct || 0) - (a.pct || 0))
+  return rows
+}
+
+/** 即将涨停：尚未封板、现价距涨停 ≤2% 的主板个股（剔除 ST / 双创 / 北交） */
+function soonRowsFromQuotes({ quotes, metaByCode, today, maxGapPct = SOON_MAX_GAP_PCT }) {
+  const rows = []
+  for (const q of quotes || []) {
+    if (!q || !q.code || q.quoteDate !== today) continue
+    if (!isMainBoard(q.code) || isStName(q.name)) continue
+    const limitUp = Number(q.limitUp)
+    const price = Number(q.price)
+    if (!(limitUp > 0) || !(price > 0)) continue
+    if (q.sealed === true && Number(q.sealFund) > 0) continue
+    const gapYuan = round(limitUp - price, 2)
+    if (!(gapYuan > 0.005)) continue
+    const gapPct = round((gapYuan / limitUp) * 100, 2)
+    if (gapPct > maxGapPct) continue
+    const meta = (metaByCode && metaByCode.get(q.code)) || {}
+    rows.push({
+      code: q.code,
+      secid: q.secid || secidOf(q.code),
+      name: q.name,
+      price: round(price, 2),
+      pct: q.pct != null ? round(Number(q.pct), 2) : null,
+      limitUp: round(limitUp, 2),
+      gapYuan,
+      gapPct,
+      amount: q.amount != null ? Number(q.amount) : null,
+      turnover: q.turnover != null ? round(Number(q.turnover), 2) : null,
+      floatCap: Number(q.floatCap) > 0 ? Number(q.floatCap) : null,
+      lbc: Number(meta.lbc) || 0,
+      lbcBase: meta.lbcBase || '',
+      lbcLabel: lbcLabelOf(meta.lbc, meta.lbcBase),
+      sector: meta.sector || meta.industry || '',
+      quoteTime: q.quoteTime || ''
+    })
+  }
+  rows.sort((a, b) => a.gapPct - b.gapPct || (b.amount || 0) - (a.amount || 0))
+  return rows
+}
+
+/** 炸板池（曾涨停未封住）：收盘后替代「即将涨停」 */
+function zbRowsFromPool(items) {
+  const out = []
+  for (const x of items || []) {
+    if (!x || !x.code) continue
+    const limitUp = Number(x.limitPrice) > 0 ? Number(x.limitPrice) : null
+    out.push({
+      code: x.code,
+      secid: x.secid || secidOf(x.code, x.market),
+      name: x.name,
+      price: x.price != null ? round(Number(x.price), 2) : null,
+      limitUp: limitUp != null ? round(limitUp, 2) : null,
+      pct: x.pct != null ? round(Number(x.pct), 2) : null,
+      blowCount: Number(x.blowCount) || 0,
+      firstSeal: Number(x.firstSeal) || 0,
+      firstSealLabel: sealLabel(x.firstSeal),
+      amount: Number(x.amount) || 0,
+      turnover: x.turnover != null ? round(Number(x.turnover), 2) : null,
+      floatCap: Number(x.floatCap) > 0 ? Number(x.floatCap) : null,
+      sector: x.sector || '',
+      ztDays: Number(x.ztDays) || 0,
+      ztCount: Number(x.ztCount) || 0,
+      board: boardTagOf(x.code)
+    })
+  }
+  out.sort((a, b) => (a.firstSeal || 999999) - (b.firstSeal || 999999) || (b.pct || 0) - (a.pct || 0))
+  return out
+}
+
+/** 涨停池：封单额 / 封比 / 连板 / 首封 / 炸板次数 / 成交额 / 换手 / 板块 */
+function limitUpRowsFromPool(items) {
+  const out = []
+  for (const x of items || []) {
+    if (!x || !x.code) continue
+    const sealFund = Number(x.sealFund) || 0
+    const lbc = Math.max(1, Number(x.lbc) || 1)
+    out.push({
+      code: x.code,
+      secid: x.secid || secidOf(x.code, x.market),
+      name: x.name,
+      price: x.price != null ? round(Number(x.price), 2) : null,
+      pct: x.pct != null ? round(Number(x.pct), 2) : null,
+      sealFund,
+      ratio: ratioOf(sealFund, x.floatCap),
+      floatCap: Number(x.floatCap) > 0 ? Number(x.floatCap) : null,
+      lbc,
+      lbcLabel: lbc === 1 ? '首板' : `${lbc}板`,
+      ztDays: Number(x.ztDays) || 0,
+      ztCount: Number(x.ztCount) || 0,
+      firstSeal: Number(x.firstSeal) || 0,
+      firstSealLabel: sealLabel(x.firstSeal),
+      blowCount: Number(x.blowCount) || 0,
+      amount: Number(x.amount) || 0,
+      turnover: x.turnover != null ? round(Number(x.turnover), 2) : null,
+      sector: x.sector || '',
+      board: boardTagOf(x.code)
+    })
+  }
+  out.sort((a, b) => b.sealFund - a.sealFund || b.lbc - a.lbc || b.amount - a.amount)
+  return out
+}
+
+/**
+ * 风向标：上一交易日 2 板以上高标今日表现。
+ * phaseKey：preopen / auction / waiting / post
+ * cursor：行情归属交易日（今日；周末为周五）
+ */
+function vaneRowsFrom({ base, quotesByCode, todaySet, zbSet, phaseKey, cursor, snapshotVaneByCode }) {
+  const rows = []
+  for (const p of base || []) {
+    if (!p || !p.code) continue
+    const q = quotesByCode ? quotesByCode.get(p.code) : null
+    const qOk = !!(q && q.quoteDate === cursor)
+    const row = {
+      code: p.code,
+      secid: p.secid || secidOf(p.code, p.market),
+      name: p.name,
+      lbc: Number(p.lbc) || 0,
+      lbcLabel: `昨${Number(p.lbc) || 0}板`,
+      sector: p.sector || '',
+      auctionPct: null,
+      auctionAmount: null,
+      price: null,
+      pct: null,
+      status: 'pending',
+      statusLabel: '待竞价'
+    }
+    if (phaseKey === 'preopen') {
+      row.pct = p.pct != null ? round(Number(p.pct), 2) : null
+      row.price = p.price != null ? round(Number(p.price), 2) : null
+      rows.push(row)
+      continue
+    }
+    if (phaseKey === 'auction' || phaseKey === 'waiting') {
+      if (qOk && (q.quotePhase === 'auction' || q.quotePhase === 'auction-final')) {
+        row.auctionPct = q.pct != null ? round(Number(q.pct), 2) : null
+        row.auctionAmount = q.amount != null ? Number(q.amount) : null
+        row.price = q.price != null ? round(Number(q.price), 2) : null
+        row.pct = row.auctionPct
+        const limitUp = Number(q.limitUp)
+        const price = Number(q.price)
+        const sealed = q.sealed === true && Number(q.sealFund) > 0
+        const gapPct = limitUp > 0 && price > 0 ? ((limitUp - price) / limitUp) * 100 : null
+        if (sealed || (phaseKey === 'waiting' && todaySet && todaySet.has(p.code))) {
+          row.status = 'auction-limit'
+          row.statusLabel = '竞价涨停'
+        } else if (gapPct != null && gapPct >= -0.005 && gapPct <= SOON_MAX_GAP_PCT) {
+          row.status = 'auction-near'
+          row.statusLabel = '竞价贴板'
+        } else {
+          row.status = 'auction'
+          row.statusLabel = phaseKey === 'waiting' ? '待开盘' : '竞价中'
+        }
+      } else if (qOk) {
+        /* 9:25 后行情已带开盘价：竞价定稿价 = 开盘价 */
+        const open = Number(q.open)
+        const prevClose = Number(q.prevClose)
+        if (open > 0 && prevClose > 0) {
+          row.auctionPct = round(((open - prevClose) / prevClose) * 100, 2)
+        }
+        row.auctionAmount = q.amount != null ? Number(q.amount) : null
+        row.price = q.price != null ? round(Number(q.price), 2) : null
+        row.pct = q.pct != null ? round(Number(q.pct), 2) : null
+        row.status = 'auction'
+        row.statusLabel = phaseKey === 'waiting' ? '待开盘' : '竞价中'
+      }
+      rows.push(row)
+      continue
+    }
+    /* 盘中 / 午间 / 收盘：竞价涨幅 = 开盘价 vs 昨收；有 9:25 快照时优先用快照口径 */
+    if (qOk) {
+      const open = Number(q.open)
+      const prevClose = Number(q.prevClose)
+      if (open > 0 && prevClose > 0) {
+        row.auctionPct = round(((open - prevClose) / prevClose) * 100, 2)
+      }
+      row.price = q.price != null ? round(Number(q.price), 2) : null
+      row.pct = q.pct != null ? round(Number(q.pct), 2) : null
+    }
+    const snapRow = snapshotVaneByCode && snapshotVaneByCode.get(p.code)
+    if (snapRow) {
+      if (snapRow.auctionPct != null) row.auctionPct = round(Number(snapRow.auctionPct), 2)
+      if (snapRow.auctionAmount != null) row.auctionAmount = Number(snapRow.auctionAmount)
+      if (row.price == null && snapRow.price != null) row.price = round(Number(snapRow.price), 2)
+    }
+    if (todaySet && todaySet.has(p.code)) {
+      row.status = 'promoted'
+      row.statusLabel = '晋级涨停'
+    } else if (zbSet && zbSet.has(p.code)) {
+      row.status = 'blown'
+      row.statusLabel = '炸板'
+    } else if (zbSet) {
+      /* 只有拿到今日炸板池时才敢判“断板”；炸板池没取到就留空，不把炸板误标成断板 */
+      row.status = 'broken'
+      row.statusLabel = '断板'
+    } else {
+      row.status = 'unknown'
+      row.statusLabel = '--'
+    }
+    rows.push(row)
+  }
+  return rows
+}
+
+/* ---------------- 落盘读写 ---------------- */
+
+function snapshotFile(date) {
+  return path.join(DABAN_DIR, `${date}.json`)
+}
+
+function readSnapshot(date) {
+  if (!/^\d{8}$/.test(String(date || ''))) return null
+  try {
+    return JSON.parse(fs.readFileSync(snapshotFile(date), 'utf8'))
+  } catch (err) {
+    return null
+  }
+}
+
+function readLatestSnapshotBefore(date) {
+  try {
+    const files = fs
+      .readdirSync(DABAN_DIR)
+      .filter((f) => /^\d{8}\.json$/.test(f))
+      .map((f) => f.slice(0, 8))
+      .filter((d) => d < date)
+      .sort()
+      .reverse()
+    for (const d of files) {
+      const snap = readSnapshot(d)
+      if (snap) return snap
+    }
+  } catch (err) {
+    /* 目录不存在 = 还没有任何快照 */
+  }
+  return null
+}
+
+function writeSnapshot(date, data) {
+  fs.mkdirSync(DABAN_DIR, { recursive: true })
+  const file = snapshotFile(date)
+  const tmp = `${file}.${process.pid}.tmp`
+  fs.writeFileSync(tmp, JSON.stringify(data), 'utf8')
+  fs.renameSync(tmp, file)
+}
+
+/* ---------------- 行情抓取 ---------------- */
+
+async function fetchQuotesChunked(secids) {
+  const list = Array.from(new Set((secids || []).filter(Boolean)))
+  if (!list.length) return []
+  const chunks = []
+  for (let i = 0; i < list.length; i += 60) chunks.push(list.slice(i, i + 60))
+  const results = await Promise.all(chunks.map((c) => tencentQuotes(c).catch(() => [])))
+  return results.flat()
+}
+
+/* ---------------- 主构建 ---------------- */
+
+async function buildDaban({ dashboard, now = beijingNow() } = {}) {
+  const market = marketStatus(now)
+  const key = market.key
+  const today = dateStamp(now)
+  const cursor = lastTradingStamp(now)
+  const weekend = isWeekend(now)
+  const dash = dashboard || {}
+  const liveLike = ['auction', 'waiting', 'morning', 'lunch', 'afternoon'].includes(key)
+
+  /* 1) 涨停池：latest = 最新有数据的交易日（盘前 / 竞价早段是上一交易日，9:25 后是今天） */
+  let latest = null
+  try {
+    latest = await getLatestTradingPool(cursor)
+  } catch (err) {
+    latest = null
+  }
+  const todayPool = latest && latest.date === cursor ? latest : null
+  let prevDayPool = null
+  if (todayPool) {
+    try {
+      prevDayPool = await getPrevTradingPool(cursor)
+    } catch (err) {
+      prevDayPool = null
+    }
+  } else {
+    prevDayPool = latest
+  }
+
+  /* 2) 股票元信息：昨日池 → 今日池覆盖 → 板块 / 候选 → 全市场涨幅前 100（实时） */
+  const metaByCode = new Map()
+  function addMeta(item, base, force) {
+    if (!item || !item.code) return
+    const code = String(item.code)
+    if (!/^\d{6}$/.test(code)) return
+    const exist = metaByCode.get(code)
+    const lbc = Number(item.lbc) || 0
+    if (!exist) {
+      metaByCode.set(code, {
+        code,
+        market: item.market === 0 || item.market === 1 ? item.market : /^6/.test(code) ? 1 : 0,
+        name: item.name || '',
+        sector: item.sector || '',
+        industry: item.industry || '',
+        lbc,
+        lbcBase: lbc > 0 ? base : ''
+      })
+      return
+    }
+    if (force || base === 'today') {
+      if (force || lbc > 0) {
+        exist.lbc = lbc
+        exist.lbcBase = lbc > 0 ? base : exist.lbcBase
+      }
+    }
+    if (item.name) exist.name = item.name
+    if (item.sector && !exist.sector) exist.sector = item.sector
+    if (item.industry && !exist.industry) exist.industry = item.industry
+    if (item.market === 0 || item.market === 1) exist.market = item.market
+  }
+  for (const x of (prevDayPool && prevDayPool.items) || []) addMeta(x, 'prev', true)
+  for (const x of (todayPool && todayPool.items) || []) addMeta(x, 'today', true)
+  const sectorBase = todayPool ? 'today' : 'prev'
+  for (const s of (dash.sectors && dash.sectors.all) || []) {
+    for (const st of s.stocks || []) {
+      addMeta({ code: st.code, name: st.name, lbc: st.lbc, sector: s.name }, sectorBase, false)
+    }
+  }
+  for (const p of dash.picks || []) {
+    if (!p) continue
+    addMeta({ code: p.code, name: p.name, lbc: p.lbc, sector: p.sector || p.sectorKey || '' }, sectorBase, false)
+  }
+  let scanOk = false
+  const scanItems = []
+  if (liveLike) {
+    try {
+      const scan = await scanMarketLeaders(100)
+      scanOk = Array.isArray(scan && scan.items) && scan.items.length > 0
+      for (const q of (scan && scan.items) || []) {
+        if (!q || !q.code || !isMainBoard(q.code) || isStName(q.name)) continue
+        scanItems.push(q)
+        addMeta({ code: q.code, name: q.name, sector: q.industry || '', industry: q.industry || '', lbc: 0 }, 'prev', false)
+      }
+    } catch (err) {
+      scanOk = false
+    }
+  }
+
+  /* 3) 涨跌停辅助集合（今日涨停池 / 炸板池） */
+  const todaySet = todayPool ? new Set(todayPool.items.map((x) => x.code)) : null
+  let zbItems = []
+  let zbSet = null
+  if (todayPool && key !== 'preopen' && key !== 'auction') {
+    try {
+      const zb = await getPool(cursor, 'zb')
+      zbItems = zb.items || []
+      zbSet = new Set(zbItems.map((x) => x.code))
+    } catch (err) {
+      zbItems = []
+    }
+  }
+
+  /* 4) 风向标底池：上一交易日 2 板以上的主板高标 */
+  const vaneBaseAll = ((prevDayPool && prevDayPool.items) || [])
+    .filter((x) => x && x.code && isMainBoard(x.code) && !isStName(x.name) && (Number(x.lbc) || 0) >= 2)
+    .sort((a, b) => (Number(b.lbc) || 0) - (Number(a.lbc) || 0) || (Number(b.amount) || 0) - (Number(a.amount) || 0))
+  const vaneBase = vaneBaseAll.slice(0, VANE_CAP)
+
+  /* 5) 行情：实时阶段取全样本；收盘只取风向标高标（看收盘涨幅） */
+  let quotes = []
+  if (liveLike) {
+    /* 优先级：风向标底池（要判晋级/炸板）→ 今日涨停池 → 全市场涨幅前 100（即将涨停的主要来源）→ 其余元信息 */
+    const picked = []
+    const seen = new Set()
+    const pushCode = (code) => {
+      const c = String(code || '')
+      if (seen.has(c)) return
+      const m = metaByCode.get(c)
+      if (!m || !isMainBoard(m.code) || isStName(m.name)) return
+      seen.add(c)
+      picked.push(secidOf(m.code, m.market))
+    }
+    for (const p of vaneBase) pushCode(p.code)
+    for (const x of (todayPool && todayPool.items) || []) pushCode(x.code)
+    for (const q of scanItems) pushCode(q.code)
+    for (const m of metaByCode.values()) pushCode(m.code)
+    quotes = await fetchQuotesChunked(picked.slice(0, 360))
+  } else if (key === 'closed' && vaneBase.length) {
+    quotes = await fetchQuotesChunked(vaneBase.map((p) => p.secid || secidOf(p.code, p.market)))
+  }
+  const quotesByCode = new Map()
+  for (const q of quotes) {
+    if (q && q.code && !quotesByCode.has(q.code)) quotesByCode.set(q.code, q)
+  }
+
+  /* 6) 竞价栏：竞价中实时统计；9:25–9:30 定稿；其余时段只回放 9:25 定稿快照 */
+  const auctionDate = key === 'preopen' ? lastTradingStamp(now, 1) : cursor
+  const histSnap = readLatestSnapshotBefore(auctionDate)
+  const prevMaxByCode = (histSnap && histSnap.max) || null
+  let auctionTab
+  if (key === 'auction' || key === 'waiting') {
+    const liveRows = auctionRowsFromQuotes({ quotes, metaByCode, today: cursor, prevMaxByCode })
+    const synced =
+      key === 'auction'
+        ? true
+        : quotes.some((q) => q && q.quoteDate === cursor && q.quotePhase === 'auction-final')
+    const trial = key === 'auction' && market.mins < 9 * 60 + 20
+    const finalRows = key === 'waiting' && synced
+      ? auctionRowsFromQuotes({ quotes, metaByCode, today: cursor, prevMaxByCode, onlyPhase: 'auction-final' })
+      : null
+    const rows = (finalRows || liveRows).slice(0, AUCTION_ROW_CAP)
+    auctionTab = {
+      key: 'auction',
+      label: '竞价',
+      count: rows.length,
+      state: 'live',
+      synced,
+      trial,
+      phaseLabel:
+        key === 'waiting'
+          ? synced
+            ? '9:25 定稿'
+            : '9:25 定稿同步中'
+          : trial
+            ? '竞价中 · 试撮可撤单'
+            : '竞价中 · 9:20 后不可撤单',
+      time: market.now,
+      dateLabel: mmdd(cursor),
+      note:
+        key === 'waiting'
+          ? synced
+            ? '9:25 定稿后的未成交买一队列（涨停价 × 买一量），正在写入今日 9:25 定稿快照。'
+            : '9:25 已到，腾讯行情还在同步定稿价；同步完成前不写定稿快照，也不把 9:24 的虚拟队列当定稿。'
+          : trial
+            ? '9:15–9:20 的买一是虚拟撮合队列，挂单可撤可加，不是真封单；9:20 锁单、9:25 定稿后才算数。'
+            : '9:20–9:25 不可撤单，但 9:25 才定稿：当前是竞价虚拟封单（涨停价 × 买一量），9:25 定稿后写入快照。',
+      foot:
+        '竞价封单 = 涨停价 × 买一量，只统计买一贴在涨停价的个股；样本 = 昨日涨停池 + 今日涨停池 + 主线候选 + 全市场涨幅前 100（剔除 ST / 双创 20cm / 北交所）。' +
+        '公开行情拿不到开盘啦「涨停委买额」里未在涨停价成交的那部分涨停价委托，本栏不冒充那个数；封单厚不等于买得到。',
+      rows
+    }
+  } else {
+    const snap = readSnapshot(auctionDate)
+    const final = snap && snap.final
+    if (final && Array.isArray(final.rows) && final.rows.length) {
+      const rows = final.rows
+        .map((r) => ({
+          ...r,
+          lbcLabel: lbcLabelOf(r.lbc, r.lbcBase),
+          prevMax: prevMaxByCode && prevMaxByCode[r.code] > 0 ? prevMaxByCode[r.code] : null
+        }))
+        .sort((a, b) => (Number(b.fund) || 0) - (Number(a.fund) || 0))
+        .slice(0, AUCTION_ROW_CAP)
+      const sameDay = auctionDate === today
+      auctionTab = {
+        key: 'auction',
+        label: '竞价',
+        count: rows.length,
+        state: 'snapshot',
+        synced: true,
+        trial: false,
+        phaseLabel: sameDay ? '今日 9:25 定稿 · 回放' : '上一交易日 9:25 定稿 · 回放',
+        time: final.hhmm || '09:25',
+        dateLabel: mmdd(auctionDate),
+        note: sameDay
+          ? '盘中 / 盘后只回放今日 9:25 定稿快照，不用收盘买一冒充竞价封单；定稿后封单变化看「涨停」栏。'
+          : '竞价还没开始：回放上一交易日 9:25 定稿快照；今日 9:15–9:25 实时统计，9:25 定稿后存档。',
+        foot:
+          '竞价封单 = 涨停价 × 买一量，只统计买一贴在涨停价的个股。昨最大 = 上一交易日 9:20–9:25 锁单期到定稿之间采样到的最大竞价封单（约 10 秒一次），没有采样记录就留空。' +
+          '公开行情拿不到开盘啦「涨停委买额」里未在涨停价成交的那部分涨停价委托，本栏不冒充那个数；快照缺失不事后补算；封单厚不等于买得到。',
+        rows
+      }
+    } else {
+      const hadSamples = !!(snap && snap.samples > 0)
+      auctionTab = {
+        key: 'auction',
+        label: '竞价',
+        count: 0,
+        state: 'idle',
+        synced: false,
+        trial: false,
+        phaseLabel: '未记录',
+        time: '',
+        dateLabel: mmdd(auctionDate),
+        note:
+          key === 'preopen'
+            ? `上一交易日（${mmdd(auctionDate)}）没有 9:25 定稿的竞价封单快照，不事后补算；今日 9:15–9:25 实时统计并在 9:25 定稿存档。`
+            : hadSamples
+              ? '当日竞价期间有采样，但 9:25 定稿快照没有写入（服务在 9:25–9:30 未运行），不事后补算；下一交易日 9:15 起重新记录。'
+              : '当日 9:25 定稿的竞价封单没有记录（功能上线前或服务在 9:15–9:30 未运行），不事后补算；下一交易日 9:15 起实时统计，9:25 定稿后自动存档。盘后不用收盘买一冒充竞价封单。',
+        foot:
+          '竞价封单 = 涨停价 × 买一量，只统计买一贴在涨停价的个股；9:15–9:25 是虚拟撮合队列（9:20 前可撤单），9:25 定稿后才算数。' +
+          '公开行情拿不到开盘啦「涨停委买额」里未在涨停价成交的那部分涨停价委托，本栏不冒充那个数；封单厚不等于买得到。',
+        rows: []
+      }
+    }
+  }
+
+  /* 7) 即将涨停栏：盘中贴板实时；收盘后改看今日炸板池 */
+  let soonTab
+  if (liveLike) {
+    const rows = soonRowsFromQuotes({ quotes, metaByCode, today: cursor }).slice(0, SOON_CAP)
+    const phaseLabel =
+      key === 'auction'
+        ? `竞价贴板 · 距涨停 ≤${SOON_MAX_GAP_PCT}%`
+        : key === 'waiting'
+          ? '9:25 定稿贴板'
+          : key === 'lunch'
+            ? '午间休市 · 11:30 快照'
+            : `盘中实时 · 距涨停 ≤${SOON_MAX_GAP_PCT}%`
+    soonTab = {
+      key: 'soon',
+      label: '即将涨停',
+      count: rows.length,
+      state: 'live',
+      phaseLabel,
+      time: market.now,
+      dateLabel: mmdd(cursor),
+      note:
+        key === 'auction'
+          ? '竞价阶段的现价是虚拟撮合价：距涨停 ≤2% 只代表虚拟价格贴板，还没封板，不等于会涨停。'
+          : key === 'lunch'
+            ? '午间休市，停在 11:30 的盘口；距涨停 ≤2% 且尚未封板。'
+            : '现价距涨停 ≤2% 且尚未封板（买一没贴在涨停价）；只做盘口观察，不构成买入信号，也不改变严格三关结论。',
+      foot:
+        '样本 = 昨日涨停池 + 今日涨停池 + 主线候选 + 全市场涨幅前 100（剔除 ST / 双创 20cm / 北交所）；按距涨停幅度从近到远排序，同幅度按成交额。',
+      rows
+    }
+  } else if (key === 'closed') {
+    const rows = zbRowsFromPool(zbItems).slice(0, ZB_CAP)
+    soonTab = {
+      key: 'soon',
+      label: '炸板池',
+      count: rows.length,
+      state: 'result',
+      phaseLabel: weekend ? '上一交易日炸板（曾涨停未封住）' : '已收盘 · 今日炸板（曾涨停未封住）',
+      time: market.now,
+      dateLabel: mmdd(cursor),
+      note:
+        '收盘后不存在「即将涨停」，这里改看当日炸板池：盘中曾封上涨停、收盘没封住的个股（东财炸板池）。炸板次数越多、回落越深越弱；只做风险观察。',
+      foot: '炸板池来自东财炸板池；涨幅为收盘涨幅，首封为当日首次封板时间，炸板次数为开板次数。',
+      rows
+    }
+  } else {
+    soonTab = {
+      key: 'soon',
+      label: '即将涨停',
+      count: 0,
+      state: 'idle',
+      phaseLabel: '待竞价',
+      time: market.now,
+      dateLabel: mmdd(cursor),
+      note: '9:15 开始竞价后统计距涨停 ≤2% 的贴板股；盘前不预估、不补算。',
+      foot: '盘中实时统计距涨停 ≤2% 且尚未封板的主板个股；收盘后改为看当日炸板池。',
+      rows: []
+    }
+  }
+
+  /* 8) 风向标栏 */
+  const snapForVane = readSnapshot(cursor)
+  const snapshotVaneByCode = new Map()
+  if (snapForVane && snapForVane.final && Array.isArray(snapForVane.final.vane)) {
+    for (const r of snapForVane.final.vane) if (r && r.code) snapshotVaneByCode.set(r.code, r)
+  }
+  const vanePhaseKey =
+    key === 'preopen' ? 'preopen' : key === 'auction' || key === 'waiting' ? key : 'post'
+  const vaneRows = vaneRowsFrom({
+    base: vaneBase,
+    quotesByCode,
+    todaySet,
+    zbSet,
+    phaseKey: vanePhaseKey,
+    cursor,
+    snapshotVaneByCode
+  })
+  const vanePhaseLabel =
+    key === 'preopen'
+      ? '待竞价'
+      : key === 'auction'
+        ? '竞价实时'
+        : key === 'waiting'
+          ? '9:25 定稿'
+          : key === 'lunch'
+            ? '11:30 快照'
+            : key === 'closed'
+              ? weekend
+                ? '上一交易日收盘'
+                : '已收盘'
+              : '盘中实时'
+  const refLabel = prevDayPool ? mmdd(prevDayPool.date) : mmdd(addDays(cursor, -1))
+  const vaneTab = {
+    key: 'vane',
+    label: '风向标',
+    count: vaneRows.length,
+    state: key === 'closed' ? 'result' : key === 'preopen' ? 'idle' : 'live',
+    phaseLabel: vanePhaseLabel,
+    time: market.now,
+    dateLabel: refLabel,
+    note:
+      key === 'preopen'
+        ? `上一交易日（${refLabel}）2 板以上的高标清单；9:15 竞价开始后实时显示它们的竞价涨幅，用来判断情绪风向。`
+        : vanePhaseKey === 'post'
+          ? `上一交易日（${refLabel}）2 板以上高标今日结果：晋级 = 今日涨停池，炸板 = 今日炸板池，断板 = 两者都不在；竞价涨幅 = 开盘价 vs 昨收（9:25 定稿价就是开盘价）。`
+          : `上一交易日（${refLabel}）2 板以上高标今日竞价表现：竞价涨幅为虚拟撮合涨幅（9:25 定稿后为定稿涨幅），只做情绪风向，不是买入信号。`,
+    foot:
+      '风向标只取上一交易日 2 板以上的主板高标（剔除 ST / 双创 20cm / 北交所），按昨日连板高度、成交额排序，最多 ' +
+      VANE_CAP +
+      ' 只；没有 2 板以上高标时说明情绪冰点，不硬凑首板。',
+    rows: vaneRows
+  }
+
+  /* 9) 涨停栏 */
+  const poolItems = (latest && latest.items) || []
+  const limitRows = limitUpRowsFromPool(poolItems)
+  const poolIsPrev = !(latest && latest.date === today)
+  const limitPhaseLabel = poolIsPrev
+    ? `上一交易日涨停池 · ${mmdd(latest && latest.date)}`
+    : key === 'waiting'
+      ? '今日涨停池 · 9:25 竞价涨停'
+      : key === 'morning' || key === 'afternoon'
+        ? '今日涨停池 · 实时'
+        : key === 'lunch'
+          ? '今日涨停池 · 11:30'
+          : '今日收盘涨停池'
+  const limitTab = {
+    key: 'limitUp',
+    label: '涨停',
+    count: limitRows.length,
+    state: poolIsPrev ? 'snapshot' : key === 'morning' || key === 'afternoon' ? 'live' : 'snapshot',
+    phaseLabel: limitPhaseLabel,
+    time: market.now,
+    dateLabel: mmdd(latest && latest.date),
+    isPrev: poolIsPrev,
+    note: poolIsPrev
+      ? `盘前 / 竞价早段显示上一交易日（${mmdd(latest && latest.date)}）涨停池；9:25 东财涨停池更新后切换为今日涨停池。`
+      : '东财涨停池实时口径：封单额为东财统计的封板资金，封比 = 封单额 / 流通市值；首封为首次封板时间，炸板为开板次数。含双创 20cm 与北交所（行尾标注），仅作统计，不进入本工具推荐口径。',
+    foot:
+      '涨停池 = 东方财富涨停池（当日封住涨停的个股）；封单额、首封、炸板次数均为东财口径，和腾讯五档实时买一（封单）可能有差异，以各自来源为准。',
+    rows: limitRows
+  }
+
+  const tabs = { auction: auctionTab, soon: soonTab, vane: vaneTab, limitUp: limitTab }
+  const labels = {
+    auction: auctionTab.label,
+    soon: soonTab.label,
+    vane: vaneTab.label,
+    limitUp: limitTab.label
+  }
+  const states = {
+    auction: auctionTab.state,
+    soon: soonTab.state,
+    vane: vaneTab.state,
+    limitUp: limitTab.state
+  }
+  const counts = {
+    auction: auctionTab.count,
+    soon: soonTab.count,
+    vane: vaneTab.count,
+    limitUp: limitTab.count
+  }
+  let entryKey
+  if (key === 'preopen') entryKey = 'limitUp'
+  else if (key === 'auction' || key === 'waiting') entryKey = 'auction'
+  else if (key === 'morning' || key === 'lunch' || key === 'afternoon') entryKey = soonTab.count > 0 ? 'soon' : 'limitUp'
+  else entryKey = 'limitUp'
+  const et = tabs[entryKey]
+  return {
+    market: { key, label: market.label, live: !!market.live, now: market.now, weekday: market.weekday },
+    tradeDate: cursor,
+    tradeDateLabel: mmdd(cursor),
+    weekend,
+    scanOk,
+    labels,
+    states,
+    counts,
+    entry: {
+      tabKey: entryKey,
+      tabLabel: et.label,
+      phaseLabel: et.phaseLabel,
+      state: et.state,
+      total: et.count,
+      rows: (et.rows || []).slice(0, 3)
+    },
+    tabs
+  }
+}
+
+/* ---------------- 定时记录：9:15–9:30 由 index.js 的定时器调用 ---------------- */
+
+async function recordDabanTick({ dashboard, now = beijingNow() } = {}) {
+  const market = marketStatus(now)
+  if (market.key !== 'auction' && market.key !== 'waiting') return null
+  const today = dateStamp(now)
+  const data = await buildDaban({ dashboard, now })
+  const tabA = data && data.tabs && data.tabs.auction
+  if (!tabA || tabA.state !== 'live') return null
+  const snap = readSnapshot(today) || { date: today, final: null, max: {}, samples: 0 }
+  snap.samples = (Number(snap.samples) || 0) + 1
+  snap.updatedAt = new Date().toISOString()
+  const hms = now.getHours() * 10000 + now.getMinutes() * 100 + now.getSeconds()
+  const bumpMax = (rows) => {
+    if (!snap.max || typeof snap.max !== 'object') snap.max = {}
+    for (const r of rows || []) {
+      if (!r || !r.code || !(Number(r.fund) > 0)) continue
+      if (!(snap.max[r.code] > 0) || Number(r.fund) > snap.max[r.code]) snap.max[r.code] = Number(r.fund)
+    }
+  }
+  if (market.key === 'auction' && hms >= 92000) {
+    bumpMax(tabA.rows)
+  }
+  if (market.key === 'waiting' && tabA.synced) {
+    bumpMax(tabA.rows)
+    const hasFinalRows = !!(snap.final && Array.isArray(snap.final.rows) && snap.final.rows.length > 0)
+    if (!hasFinalRows) {
+      snap.final = {
+        capturedAt: new Date().toISOString(),
+        hhmm: hhmm(now),
+        rows: (tabA.rows || []).map((r) => ({
+          code: r.code,
+          secid: r.secid,
+          name: r.name,
+          fund: r.fund,
+          ratio: r.ratio,
+          pct: r.pct,
+          price: r.price,
+          limitUp: r.limitUp,
+          bid1Vol: r.bid1Vol,
+          floatCap: r.floatCap,
+          lbc: r.lbc,
+          lbcBase: r.lbcBase,
+          sector: r.sector
+        })),
+        vane: ((data.tabs.vane && data.tabs.vane.rows) || []).map((r) => ({
+          code: r.code,
+          name: r.name,
+          lbc: r.lbc,
+          sector: r.sector,
+          auctionPct: r.auctionPct,
+          auctionAmount: r.auctionAmount,
+          price: r.price
+        }))
+      }
+    }
+  }
+  writeSnapshot(today, snap)
+  return snap
+}
+
+module.exports = {
+  buildDaban,
+  recordDabanTick,
+  readSnapshot,
+  auctionRowsFromQuotes,
+  soonRowsFromQuotes,
+  zbRowsFromPool,
+  limitUpRowsFromPool,
+  vaneRowsFrom,
+  isMainBoard,
+  mmdd,
+  lastTradingStamp
+}

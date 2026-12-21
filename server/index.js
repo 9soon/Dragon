@@ -66,6 +66,7 @@ const {
 const { recordRecommendations, getRecAudit } = require('./rec-ledger')
 const { ensureReversalWatch } = require('./reversal-watch')
 const { buildMainline } = require('./mainline')
+const { buildDaban, recordDabanTick } = require('./daban')
 
 const PORT = Number(process.env.PORT || 8787)
 const DIST = path.join(__dirname, '..', 'dist')
@@ -766,6 +767,30 @@ async function getSharedAuction() {
   }
 }
 
+/* 打板页 / 首页入口共用同一份短缓存，避免入口轮询和打板页轮询重复抓行情 */
+const DABAN_SHARED_TTL = 1500
+let dabanCacheData = null
+let dabanCacheAt = 0
+let dabanCachePromise = null
+
+async function getSharedDaban() {
+  const now = Date.now()
+  if (dabanCacheData && now - dabanCacheAt < DABAN_SHARED_TTL) return dabanCacheData
+  if (dabanCachePromise) return dabanCachePromise
+  dabanCachePromise = (async () => {
+    const dashboard = await getDashboard().catch(() => null)
+    const data = await buildDaban({ dashboard })
+    dabanCacheData = data
+    dabanCacheAt = Date.now()
+    return data
+  })()
+  try {
+    return await dabanCachePromise
+  } finally {
+    dabanCachePromise = null
+  }
+}
+
 /* 9:30 后竞价视角切到盘中：板块溢出只回放当日 9:25 定稿快照，不新增、不弹窗 */
 let spillSnapshotCache = { date: '', payload: null }
 function readSpillFinalSnapshot(tradeDate) {
@@ -1107,6 +1132,38 @@ const server = http.createServer(async (req, res) => {
       return
     }
 
+    /* 打板页：竞价封单（9:15–9:25 实时 / 9:25 定稿快照回放）、即将涨停（盘后=炸板池）、风向标、涨停池 */
+    if (pathname === '/api/daban') {
+      try {
+        const data = await getSharedDaban()
+        const base = {
+          ok: true,
+          at: Date.now(),
+          serverTime: hhmm(beijingNow()),
+          market: data.market,
+          tradeDate: data.tradeDate,
+          tradeDateLabel: data.tradeDateLabel,
+          weekend: data.weekend,
+          scanOk: data.scanOk,
+          labels: data.labels,
+          states: data.states,
+          counts: data.counts,
+          entry: data.entry
+        }
+        if (url.searchParams.get('entry') === '1') {
+          sendJson(res, 200, base)
+        } else {
+          sendJson(res, 200, { ...base, tabs: data.tabs })
+        }
+      } catch (err) {
+        sendJson(res, 200, {
+          ok: false,
+          error: `打板数据生成失败：${(err && err.message) || '未知错误'}`
+        })
+      }
+      return
+    }
+
     if (pathname === '/api/alerts') {
       const auction = await getSharedAuction()
       sendJson(res, 200, buildAuctionAlerts(auction))
@@ -1312,6 +1369,24 @@ server.listen(PORT, '0.0.0.0', () => {
     }
   }
   setInterval(snapshotAuctionWindow, 15000)
+
+  /* 打板「竞价封单」取样：9:15–9:30 每 10 秒记一次，9:20 后与 9:25 定稿累计“最大委买”并落 9:25 定稿快照；
+     页面没开也会记录，盘后 / 次日可回放。带重入保护，单轮失败不连累下一轮 */
+  let dabanTickBusy = false
+  setInterval(async () => {
+    if (dabanTickBusy) return
+    const market = marketStatus()
+    if (!['auction', 'waiting'].includes(market.key)) return
+    dabanTickBusy = true
+    try {
+      const dashboard = await getDashboard().catch(() => null)
+      await recordDabanTick({ dashboard })
+    } catch (err) {
+      console.error('[daban-tick]', err && err.message)
+    } finally {
+      dabanTickBusy = false
+    }
+  }, 10000)
 
   /* 收盘后自动重建一次看板：即使没人打开页面，也用最终收盘价把推荐台账定稿 */
   let lastCloseFinalizeKey = ''
