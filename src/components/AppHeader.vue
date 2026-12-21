@@ -9,7 +9,7 @@ const props = defineProps({
   alertEnabled: { type: Boolean, default: true }
 })
 
-defineEmits(['refresh', 'open-alerts'])
+defineEmits(['refresh', 'open-alerts', 'open-daban'])
 
 const market = computed(() => (props.dashboard && props.dashboard.market) || null)
 const live = computed(() => !!(market.value && market.value.live))
@@ -65,6 +65,9 @@ const metaLabel = computed(() => {
           <i class="dot" :class="live ? 'dot--live' : 'dot--gold'"></i>
           {{ market ? (live ? market.label : market.snapshotLabel || market.label) : '接入中' }}
         </span>
+        <button class="daban-btn" aria-label="进入竞价打板" @click="$emit('open-daban')">
+          竞价打板
+        </button>
         <button
           class="icon-btn alert-btn"
           :class="{ 'has-unread': unreadAlerts > 0, 'is-off': !alertEnabled }"
@@ -114,6 +117,36 @@ const metaLabel = computed(() => {
 </template>
 
 <style scoped>
+/* 头部「竞价打板」直达入口：金色胶囊，和右侧铃铛 / 刷新两个图标按钮并排 */
+.daban-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 99px;
+  border: 1px solid rgba(243, 199, 119, 0.42);
+  background: linear-gradient(140deg, rgba(243, 199, 119, 0.22), rgba(243, 199, 119, 0.07));
+  color: #ffe1a6;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  white-space: nowrap;
+  transition: 0.2s ease;
+}
+
+.daban-btn:hover {
+  border-color: rgba(243, 199, 119, 0.65);
+  background: rgba(243, 199, 119, 0.26);
+  color: #fff1d2;
+}
+
+.daban-btn:active {
+  opacity: 0.7;
+}
+
 .alert-btn {
   position: relative;
 }
@@ -160,8 +193,10 @@ const metaLabel = computed(() => {
   border: 1px solid rgba(10, 12, 18, 0.9);
 }
 
-@media (max-width: 430px) {
-  .brand-sub {
+/* 480px 以下：品牌副标题与 LONGMAI 英文让位给「竞价打板」入口，保证单行不换行、不挤压 */
+@media (max-width: 480px) {
+  .brand-sub,
+  .brand-name em {
     display: none;
   }
 }

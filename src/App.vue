@@ -359,6 +359,7 @@ onBeforeUnmount(() => {
         :alert-enabled="alertState.enabled"
         @refresh="manualRefresh"
         @open-alerts="openAlertCenter"
+        @open-daban="openDaban('auction')"
       />
 
       <div v-if="staleBackend" class="stale-bar">

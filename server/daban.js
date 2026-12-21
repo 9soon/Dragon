@@ -13,9 +13,12 @@
  *            现价、晋级（今日涨停池）/ 炸板（今日炸板池）/ 断板。
  *   涨停     东财涨停池：封单额、封比、连板、首封、炸板次数、成交额、换手、板块；含双创 / 北交仅作统计。
  *
+ * 换手率：涨停 / 炸板来自东财池字段；竞价 / 风向标来自腾讯行情 turnover（成交量 / 流通股本）；
+ *         竞价阶段成交量是虚拟撮合量，9:25 定稿后才是竞价换手；拿不到就留空，不补算。
  * 落盘：.cache/daban/YYYYMMDD.json
  *   { date, updatedAt, samples, max: { code: fund }, final: { capturedAt, hhmm, rows, vane } }
  *   max 记录 9:20–9:25 锁单期到 9:25 定稿之间采样到的最大竞价封单，供下一交易日「昨最大」使用。
+ *   final.rows 含 turnover（9:25 竞价换手），final.vane 含 turnover。
  */
 
 const fs = require('fs')
@@ -130,6 +133,7 @@ function auctionRowsFromQuotes({ quotes, metaByCode, today, prevMaxByCode, onlyP
       limitUp: q.limitUp != null ? round(Number(q.limitUp), 2) : null,
       bid1Vol: q.bid1Vol != null ? Math.round(Number(q.bid1Vol)) : null,
       floatCap,
+      turnover: q.turnover != null && Number.isFinite(Number(q.turnover)) ? round(Number(q.turnover), 2) : null,
       lbc: Number(meta.lbc) || 0,
       lbcBase: meta.lbcBase || '',
       lbcLabel: lbcLabelOf(meta.lbc, meta.lbcBase),
@@ -264,6 +268,7 @@ function vaneRowsFrom({ base, quotesByCode, todaySet, zbSet, phaseKey, cursor, s
       auctionAmount: null,
       price: null,
       pct: null,
+      turnover: null,
       status: 'pending',
       statusLabel: '待竞价'
     }
@@ -279,6 +284,7 @@ function vaneRowsFrom({ base, quotesByCode, todaySet, zbSet, phaseKey, cursor, s
         row.auctionAmount = q.amount != null ? Number(q.amount) : null
         row.price = q.price != null ? round(Number(q.price), 2) : null
         row.pct = row.auctionPct
+        row.turnover = q.turnover != null && Number.isFinite(Number(q.turnover)) ? round(Number(q.turnover), 2) : null
         const limitUp = Number(q.limitUp)
         const price = Number(q.price)
         const sealed = q.sealed === true && Number(q.sealFund) > 0
@@ -303,6 +309,7 @@ function vaneRowsFrom({ base, quotesByCode, todaySet, zbSet, phaseKey, cursor, s
         row.auctionAmount = q.amount != null ? Number(q.amount) : null
         row.price = q.price != null ? round(Number(q.price), 2) : null
         row.pct = q.pct != null ? round(Number(q.pct), 2) : null
+        row.turnover = q.turnover != null && Number.isFinite(Number(q.turnover)) ? round(Number(q.turnover), 2) : null
         row.status = 'auction'
         row.statusLabel = phaseKey === 'waiting' ? '待开盘' : '竞价中'
       }
@@ -318,12 +325,14 @@ function vaneRowsFrom({ base, quotesByCode, todaySet, zbSet, phaseKey, cursor, s
       }
       row.price = q.price != null ? round(Number(q.price), 2) : null
       row.pct = q.pct != null ? round(Number(q.pct), 2) : null
+      row.turnover = q.turnover != null && Number.isFinite(Number(q.turnover)) ? round(Number(q.turnover), 2) : null
     }
     const snapRow = snapshotVaneByCode && snapshotVaneByCode.get(p.code)
     if (snapRow) {
       if (snapRow.auctionPct != null) row.auctionPct = round(Number(snapRow.auctionPct), 2)
       if (snapRow.auctionAmount != null) row.auctionAmount = Number(snapRow.auctionAmount)
       if (row.price == null && snapRow.price != null) row.price = round(Number(snapRow.price), 2)
+      if (row.turnover == null && snapRow.turnover != null) row.turnover = round(Number(snapRow.turnover), 2)
     }
     if (todaySet && todaySet.has(p.code)) {
       row.status = 'promoted'
@@ -576,6 +585,7 @@ async function buildDaban({ dashboard, now = beijingNow() } = {}) {
             : '9:20–9:25 不可撤单，但 9:25 才定稿：当前是竞价虚拟封单（涨停价 × 买一量），9:25 定稿后写入快照。',
       foot:
         '竞价封单 = 涨停价 × 买一量，只统计买一贴在涨停价的个股；样本 = 昨日涨停池 + 今日涨停池 + 主线候选 + 全市场涨幅前 100（剔除 ST / 双创 20cm / 北交所）。' +
+        '换手 = 腾讯行情换手率（成交量 / 流通股本），竞价阶段成交量是虚拟撮合量，9:25 定稿后才是竞价换手。' +
         '公开行情拿不到开盘啦「涨停委买额」里未在涨停价成交的那部分涨停价委托，本栏不冒充那个数；封单厚不等于买得到。',
       rows
     }
@@ -607,6 +617,7 @@ async function buildDaban({ dashboard, now = beijingNow() } = {}) {
           : '竞价还没开始：回放上一交易日 9:25 定稿快照；今日 9:15–9:25 实时统计，9:25 定稿后存档。',
         foot:
           '竞价封单 = 涨停价 × 买一量，只统计买一贴在涨停价的个股。昨最大 = 上一交易日 9:20–9:25 锁单期到定稿之间采样到的最大竞价封单（约 10 秒一次），没有采样记录就留空。' +
+          '换手 = 腾讯行情换手率；9:25 定稿快照里没存换手（早于换手字段上线）就留空，不事后补算。' +
           '公开行情拿不到开盘啦「涨停委买额」里未在涨停价成交的那部分涨停价委托，本栏不冒充那个数；快照缺失不事后补算；封单厚不等于买得到。',
         rows
       }
@@ -630,6 +641,7 @@ async function buildDaban({ dashboard, now = beijingNow() } = {}) {
               : '当日 9:25 定稿的竞价封单没有记录（功能上线前或服务在 9:15–9:30 未运行），不事后补算；下一交易日 9:15 起实时统计，9:25 定稿后自动存档。盘后不用收盘买一冒充竞价封单。',
         foot:
           '竞价封单 = 涨停价 × 买一量，只统计买一贴在涨停价的个股；9:15–9:25 是虚拟撮合队列（9:20 前可撤单），9:25 定稿后才算数。' +
+          '换手 = 腾讯行情换手率（成交量 / 流通股本），竞价阶段成交量是虚拟撮合量，9:25 定稿后才是竞价换手。' +
           '公开行情拿不到开盘啦「涨停委买额」里未在涨停价成交的那部分涨停价委托，本栏不冒充那个数；封单厚不等于买得到。',
         rows: []
       }
@@ -745,7 +757,8 @@ async function buildDaban({ dashboard, now = beijingNow() } = {}) {
     foot:
       '风向标只取上一交易日 2 板以上的主板高标（剔除 ST / 双创 20cm / 北交所），按昨日连板高度、成交额排序，最多 ' +
       VANE_CAP +
-      ' 只；没有 2 板以上高标时说明情绪冰点，不硬凑首板。',
+      ' 只；没有 2 板以上高标时说明情绪冰点，不硬凑首板。' +
+      '换手 = 今日换手率（腾讯行情口径）：竞价阶段为竞价撮合量 / 流通股本，盘中 / 收盘为当日累计换手；盘前没有行情就留空，不补算。',
     rows: vaneRows
   }
 
@@ -866,6 +879,7 @@ async function recordDabanTick({ dashboard, now = beijingNow() } = {}) {
           limitUp: r.limitUp,
           bid1Vol: r.bid1Vol,
           floatCap: r.floatCap,
+          turnover: r.turnover != null ? r.turnover : null,
           lbc: r.lbc,
           lbcBase: r.lbcBase,
           sector: r.sector
@@ -877,7 +891,8 @@ async function recordDabanTick({ dashboard, now = beijingNow() } = {}) {
           sector: r.sector,
           auctionPct: r.auctionPct,
           auctionAmount: r.auctionAmount,
-          price: r.price
+          price: r.price,
+          turnover: r.turnover != null ? r.turnover : null
         }))
       }
     }

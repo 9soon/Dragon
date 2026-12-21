@@ -16,7 +16,8 @@ const LIMIT_SORTS = [
   { key: 'seal', label: '封单额' },
   { key: 'lbc', label: '连板' },
   { key: 'firstSeal', label: '首封' },
-  { key: 'amount', label: '成交额' }
+  { key: 'amount', label: '成交额' },
+  { key: 'turnover', label: '换手' }
 ]
 const STATUS_TONE = {
   promoted: 'is-up',
@@ -111,6 +112,14 @@ const rows = computed(() => {
         (b.lbc || 0) - (a.lbc || 0)
     )
   }
+  if (limitSort.value === 'turnover') {
+    return src.sort(
+      (a, b) =>
+        (b.turnover || 0) - (a.turnover || 0) ||
+        (b.sealFund || 0) - (a.sealFund || 0) ||
+        (b.lbc || 0) - (a.lbc || 0)
+    )
+  }
   return src.sort(bySeal)
 })
 
@@ -126,6 +135,14 @@ function lotsText(v) {
   if (!Number.isFinite(n) || n <= 0) return '--'
   if (n >= 10000) return `${(n / 10000).toFixed(1)}万手`
   return `${Math.round(n)}手`
+}
+
+/* 换手率：只展示行情/涨停池确实给出的数，缺失就不显示（不编造） */
+function turnoverSub(v) {
+  if (v == null) return ''
+  const n = Number(v)
+  if (!Number.isFinite(n) || n < 0) return ''
+  return `换手 ${n.toFixed(2)}%`
 }
 
 /* 名字行只放连板标签；20cm/北交 放到底部 meta 里，避免挤掉股票名 */
@@ -201,7 +218,7 @@ const viewRows = computed(() => {
         tone: 'is-gold'
       }
       base.bar = top > 0 && r.fund > 0 ? Math.max(4, Math.round((r.fund / top) * 100)) : 0
-      base.m2 = { text: fmtPct(r.pct), sub: '', tone: pctTone(r.pct) }
+      base.m2 = { text: fmtPct(r.pct), sub: turnoverSub(r.turnover), tone: pctTone(r.pct) }
       base.m3 = { text: r.sector || '--', tone: '', kind: 'sector' }
       base.meta = [
         { t: `封比 ${r.ratio == null ? '--' : `${r.ratio}%`}` },
@@ -218,12 +235,11 @@ const viewRows = computed(() => {
           sub: r.blowCount > 0 ? `炸 ${r.blowCount} 次` : '未炸板',
           tone: r.blowCount >= 2 ? 'is-warn' : 'is-gold'
         }
-        base.m2 = { text: fmtPct(r.pct), sub: '', tone: pctTone(r.pct) }
+        base.m2 = { text: fmtPct(r.pct), sub: turnoverSub(r.turnover), tone: pctTone(r.pct) }
         base.m3 = { text: r.sector || '--', tone: '', kind: 'sector' }
         base.meta = [
           { t: `涨停价 ${fmtPrice(r.limitUp)}` },
           { t: `成交 ${fmtMoney(r.amount || 0, { sign: false })}` },
-          ...(r.turnover != null ? [{ t: `换手 ${r.turnover}%` }] : []),
           { t: r.ztDays >= 2 ? `曾 ${r.ztDays} 连板` : '曾涨停' }
         ]
         return base
@@ -235,20 +251,19 @@ const viewRows = computed(() => {
       }
       base.bar =
         r.gapPct != null ? Math.max(4, Math.round((1 - Math.min(1, r.gapPct / 2)) * 100)) : 0
-      base.m2 = { text: fmtPct(r.pct), sub: '', tone: pctTone(r.pct) }
+      base.m2 = { text: fmtPct(r.pct), sub: turnoverSub(r.turnover), tone: pctTone(r.pct) }
       base.m3 = { text: r.sector || '--', tone: '', kind: 'sector' }
       base.meta = [
         { t: `现价 ${fmtPrice(r.price)}` },
         { t: `涨停价 ${fmtPrice(r.limitUp)}` },
-        ...(r.amount != null ? [{ t: `成交 ${fmtMoney(r.amount, { sign: false })}` }] : []),
-        ...(r.turnover != null ? [{ t: `换手 ${r.turnover}%` }] : [])
+        ...(r.amount != null ? [{ t: `成交 ${fmtMoney(r.amount, { sign: false })}` }] : [])
       ]
       return base
     }
 
     if (k === 'vane') {
       base.m1 = { text: fmtPct(r.auctionPct), sub: '', tone: pctTone(r.auctionPct) }
-      base.m2 = { text: fmtPct(r.pct), sub: '', tone: pctTone(r.pct) }
+      base.m2 = { text: fmtPct(r.pct), sub: turnoverSub(r.turnover), tone: pctTone(r.pct) }
       base.m3 = {
         text: r.statusLabel || '--',
         tone: STATUS_TONE[r.status] || 'is-soft',
@@ -279,8 +294,14 @@ const viewRows = computed(() => {
     } else if (limitSort.value === 'amount') {
       base.m1 = {
         text: fmtMoney(r.amount || 0, { sign: false }),
-        sub: r.turnover != null ? `换手 ${r.turnover}%` : '成交额',
+        sub: '成交额',
         tone: 'is-soft'
+      }
+    } else if (limitSort.value === 'turnover') {
+      base.m1 = {
+        text: r.turnover != null ? `${Number(r.turnover).toFixed(2)}%` : '--',
+        sub: r.turnover != null ? '换手率' : '无换手数据',
+        tone: r.turnover != null ? 'is-soft' : 'is-dim'
       }
     } else {
       base.m1 = {
@@ -291,14 +312,17 @@ const viewRows = computed(() => {
       base.bar =
         top > 0 && r.sealFund > 0 ? Math.max(4, Math.round((r.sealFund / top) * 100)) : 0
     }
-    base.m2 = { text: fmtPct(r.pct), sub: '', tone: pctTone(r.pct) }
+    base.m2 = {
+      text: fmtPct(r.pct),
+      sub: limitSort.value === 'turnover' ? '' : turnoverSub(r.turnover),
+      tone: pctTone(r.pct)
+    }
     base.m3 = { text: r.sector || '--', tone: '', kind: 'sector' }
     base.meta = [
       { t: `封比 ${r.ratio == null ? '--' : `${r.ratio}%`}` },
       { t: `首封 ${r.firstSealLabel || '--:--'}` },
       ...(r.blowCount > 0 ? [{ t: `炸板 ${r.blowCount} 次`, tone: 'is-warn' }] : []),
-      { t: `成交 ${fmtMoney(r.amount || 0, { sign: false })}` },
-      ...(r.turnover != null ? [{ t: `换手 ${r.turnover}%` }] : [])
+      { t: `成交 ${fmtMoney(r.amount || 0, { sign: false })}` }
     ]
     return base
   })
