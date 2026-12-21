@@ -8,7 +8,8 @@ const props = defineProps({
   dashboard: { type: Object, required: true },
   quotes: { type: Object, default: () => ({}) },
   quoteAt: { type: Number, default: 0 },
-  polling: { type: Boolean, default: false }
+  polling: { type: Boolean, default: false },
+  stale: { type: Boolean, default: false }
 })
 
 const filter = ref('all')
@@ -49,9 +50,9 @@ const gateEmpty = computed(() => props.dashboard.gate && props.dashboard.gate.ke
           <h2>先主线，后个股</h2>
         </div>
         <div class="live-box">
-          <span class="live-line">
-            <i class="dot" :class="live ? 'dot--live' : 'dot--gold'"></i>
-            {{ live ? '价格 1s' : '非交易时段' }}
+          <span class="live-line" :class="{ 'is-stale': stale }">
+            <i class="dot" :class="stale ? 'dot--warn' : live ? 'dot--live' : 'dot--gold'"></i>
+            {{ stale ? '行情未更新' : live ? '价格 1s' : '非交易时段' }}
           </span>
           <span class="mono dim">{{ quoteClock }}</span>
         </div>
@@ -124,7 +125,9 @@ const gateEmpty = computed(() => props.dashboard.gate && props.dashboard.gate.ke
         催化属于本机人工核验：未核验的标的一律按观察分展示；标记为纯传闻的方向会直接从本页剔除。
       </p>
       <p class="dim">
-        价格来自腾讯公开行情，1 秒轮询；封单金额由腾讯实时买一队列计算，只在涨停封板时显示，开板即提示；未拿到实时队列时退回涨停池快照并标注。榜单每 10 秒重建、资金约 20 秒刷新一次。接口异常时会保留上一份有效快照并明确标注。
+        价格来自腾讯公开行情，1 秒轮询；封单金额 = 涨停价 × 买一量，只认真实买一队列：9:15–9:25 集合竞价的虚拟买一不算封单（9:25 定稿后才计），
+        连续竞价标「实时买一」，15:00 后标「收盘封单」，盘前与周末标「昨收封单」；开板即提示；未拿到实时队列时退回涨停池快照并标注。
+        行情长时间未更新会在右上角提示。榜单每 10 秒重建、资金约 20 秒刷新一次。
       </p>
     </section>
   </div>
@@ -168,6 +171,16 @@ const gateEmpty = computed(() => props.dashboard.gate && props.dashboard.gate.ke
   gap: 5px;
   color: var(--muted);
   white-space: nowrap;
+}
+
+.live-line.is-stale {
+  color: var(--gold);
+}
+
+.dot--warn {
+  background: var(--gold);
+  box-shadow: 0 0 0 0 rgba(243, 199, 119, 0.5);
+  animation: pulseDot 1.7s infinite;
 }
 
 .pick-head-desc {

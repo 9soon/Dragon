@@ -111,16 +111,19 @@ const footHint = computed(() => {
     <div
       v-if="seal"
       class="pick-seal"
-      :class="seal.sealed ? 'is-sealed' : 'is-open'"
+      :class="seal.sealed ? 'is-sealed' : seal.wait ? 'is-wait' : 'is-open'"
     >
-      <span class="pick-seal-label">{{ seal.sealed ? '涨停封单' : '封单状态' }}</span>
+      <span class="pick-seal-label">
+        {{ seal.sealed ? '涨停封单' : seal.wait ? seal.waitLabel : '封单状态' }}
+      </span>
       <b v-if="seal.sealed">{{ fmtMoney(seal.fund, { sign: false }) }}</b>
+      <b v-else-if="seal.wait" class="pick-seal-wait">{{ seal.waitValue }}</b>
       <b v-else class="is-down">已开板</b>
       <span v-if="seal.sealed" class="pick-seal-meta">
         占流通 {{ seal.ratio != null ? `${seal.ratio}%` : '--' }} ·
-        {{ seal.live ? '实时买一' : '池快照' }}
+        {{ seal.meta }}
       </span>
-      <span v-else class="pick-seal-meta">实时买一队列已消失</span>
+      <span v-else class="pick-seal-meta">{{ seal.wait ? seal.meta : seal.note }}</span>
     </div>
 
     <div v-if="tags.length" class="chip-row pick-tags">
@@ -212,6 +215,18 @@ const footHint = computed(() => {
 
 .pick-seal.is-open b {
   color: var(--down);
+}
+
+.pick-seal.is-wait {
+  border-color: rgba(243, 199, 119, 0.22);
+  background: rgba(243, 199, 119, 0.05);
+}
+
+.pick-seal.is-wait b.pick-seal-wait {
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: #dcc194;
 }
 
 .pick-seal-label {

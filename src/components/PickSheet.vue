@@ -173,15 +173,17 @@ const subtitle = computed(() => {
           <div class="detail-cell"><small>主力净流入</small><b :class="live.mainInflow > 0 ? 'is-up' : live.mainInflow < 0 ? 'is-down' : ''">{{ fmtMoney(live.mainInflow) }}</b></div>
           <div class="detail-cell"><small>流通市值</small><b>{{ fmtCap(pick.floatCap) }}</b></div>
           <div class="detail-cell">
-            <small>封单金额{{ sealInfo && sealInfo.live ? ' · 实时' : sealInfo ? ' · 快照' : '' }}</small>
+            <small>封单金额{{ sealInfo ? ` · ${sealInfo.short}` : '' }}</small>
             <b v-if="sealInfo && sealInfo.sealed" class="is-up">{{ fmtMoney(sealInfo.fund, { sign: false }) }}</b>
+            <b v-else-if="sealInfo && sealInfo.wait" class="seal-wait">{{ sealInfo.waitShort }}</b>
             <b v-else-if="sealInfo" class="is-down">已开板</b>
             <b v-else>--</b>
           </div>
           <div class="detail-cell"><small>成交额</small><b>{{ fmtMoney(pick.amount) }}</b></div>
         </div>
         <p v-if="pick.lbc > 0 || pick.sealFund > 0" class="seal-note dim">
-          封单金额 = 实时买一价 × 买一量，仅在涨停封板时有效；实时买一队列消失即按开板显示。
+          封单金额 = 涨停价 × 买一量，只认真实买一队列：9:15–9:25 集合竞价为虚拟撮合，不算封单，9:25 定稿后才计；
+          开板即提示，收盘后标「收盘封单」，盘前与周末显示「昨收封单」。
         </p>
       </div>
 
@@ -242,6 +244,12 @@ const subtitle = computed(() => {
   margin: 8px 0 0;
   font-size: 11px;
   line-height: 1.65;
+}
+
+.seal-wait {
+  font-size: 12px;
+  font-weight: 500;
+  color: #dcc194;
 }
 
 .discipline-line {

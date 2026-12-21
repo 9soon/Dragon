@@ -2,7 +2,7 @@
 
 const fs = require('fs')
 const path = require('path')
-const { fetchJson, requestRaw, cached, num, round, dateStamp, addDays, isWeekend, sleep } = require('./util')
+const { fetchJson, requestRaw, cached, num, round, dateStamp, addDays, isWeekend, sleep, beijingNow } = require('./util')
 
 const UT_QUOTE = 'fa5fd1943c7b386f172d6893dbfba10b'
 const UT_FLOW = 'b2884a393a59ad64002292a3e90d46a5'
@@ -425,6 +425,27 @@ function tencentSymbol(secid) {
 const tqCache = new Map()
 const tqInflight = new Map()
 
+/* 行情落点所在时段（按行情自带日期 + 北京时间判定）：
+   auction     9:15–9:25 集合竞价，买一是虚拟撮合队列，会随撤单/加单变化，不是封单
+   auction-final 9:25–9:30 竞价定稿后的未成交买一队列
+   continuous  连续竞价（含 9:30–11:30、13:00–15:00）
+   break       午间休市（停在 11:30 的买一队列）
+   closed      15:00 后（收盘买一队列）
+   prev        行情日期不是今天（盘前 / 周末看到的上一交易日收盘快照）
+   preopen     当天 9:15 前（极少见） */
+function quotePhaseOf(quoteDate, hms, today) {
+  if (!quoteDate || quoteDate !== today) return 'prev'
+  const n = Number(hms)
+  if (!Number.isFinite(n)) return 'prev'
+  if (n < 91500) return 'preopen'
+  if (n < 92500) return 'auction'
+  if (n < 93000) return 'auction-final'
+  if (n <= 113000) return 'continuous'
+  if (n < 130000) return 'break'
+  if (n <= 150000) return 'continuous'
+  return 'closed'
+}
+
 async function tencentQuotes(secids) {
   const pairs = []
   for (const secid of secids || []) {
@@ -438,6 +459,7 @@ async function tencentQuotes(secids) {
   if (tqInflight.has(key)) return tqInflight.get(key)
   const task = (async () => {
     try {
+      const today = dateStamp(beijingNow())
       const url = `https://qt.gtimg.cn/q=${pairs.map((p) => p.sym).join(',')}`
       const buf = await requestRaw(url, { timeout: 6000, referer: 'https://gu.qq.com/' })
       const text = decodeGbk(buf)
@@ -455,6 +477,8 @@ async function tencentQuotes(secids) {
         const floatCapYi = num(f[44], null)
         const totalCapYi = num(f[45], null)
         const t = String(f[30] || '')
+        const quoteDate = t.length === 14 ? t.slice(0, 8) : ''
+        const quotePhase = quotePhaseOf(quoteDate, t.slice(8, 14), today)
         const limitUp = num(f[47], null)
         const limitDown = num(f[48], null)
         const priceNow = num(f[3], null)
@@ -503,6 +527,8 @@ async function tencentQuotes(secids) {
           sealed,
           sealFund: sealed ? Math.round(limitUp * num(f[10], 0) * 100) : null,
           quoteTime: t.length === 14 ? `${t.slice(8, 10)}:${t.slice(10, 12)}:${t.slice(12, 14)}` : '',
+          quoteDate,
+          quotePhase,
           source: 'tencent'
         })
       }
@@ -720,6 +746,8 @@ async function batchQuotes(secids, { seal = false } = {}) {
             totalCap: pick(tqPriceOk ? t.totalCap : null, q.totalCap),
             floatCap: pick(tqPriceOk ? t.floatCap : null, q.floatCap),
             quoteTime: t.quoteTime || q.quoteTime,
+            quoteDate: t.quoteDate || q.quoteDate || '',
+            quotePhase: t.quotePhase || q.quotePhase || '',
             mainInflow: staleEm ? null : q.mainInflow,
             mainPct: staleEm ? null : q.mainPct,
             mainStale: staleEm,
@@ -1439,5 +1467,6 @@ module.exports = {
   tencentKline,
   boardFlowSnapshot,
   normalizePoolItem,
+  quotePhaseOf,
   UT_QUOTE
 }

@@ -46,6 +46,7 @@ const error = ref('')
 const quotes = ref({})
 const indexQuote = ref(null)
 const quoteAt = ref(0)
+const quoteRecvAt = ref(0)
 const polling = ref(false)
 const now = ref(new Date())
 
@@ -69,6 +70,12 @@ const clock = computed(() =>
 )
 
 const isLive = computed(() => !!(dashboard.value && dashboard.value.market && dashboard.value.market.live))
+/* 行情回包长时间没更新（后台冻结 / 断网 / 请求卡住）就在选票页明确提示，不把旧帧冒充实时 */
+const quoteStale = computed(() => {
+  if (!quoteAt.value || !quoteRecvAt.value) return false
+  const limit = isLive.value ? 6000 : 45000
+  return now.value.getTime() - quoteRecvAt.value > limit
+})
 const marketKey = computed(
   () => (dashboard.value && dashboard.value.market && dashboard.value.market.key) || 'closed'
 )
@@ -145,6 +152,7 @@ async function pollQuotes() {
       quotes.value = next
       if (nextIndex) indexQuote.value = nextIndex
       quoteAt.value = at
+      quoteRecvAt.value = Date.now()
     }
   } catch (e) {
     /* 单次行情失败静默，保留上一帧 */
@@ -228,6 +236,16 @@ function openAlertCatalyst(alert) {
   })
 }
 
+function resumeRefresh() {
+  if (document.hidden) return
+  loadDashboard({ silent: true })
+  pollQuotes()
+  pollAlerts()
+  scheduleDashboard()
+  scheduleQuotes()
+  scheduleAlerts()
+}
+
 function handleVisibility() {
   if (document.hidden) {
     clearTimeout(dashTimer)
@@ -235,12 +253,16 @@ function handleVisibility() {
     if (!alertState.desktop) clearTimeout(alertTimer)
     return
   }
-  loadDashboard({ silent: true })
-  pollQuotes()
-  pollAlerts()
-  scheduleDashboard()
-  scheduleQuotes()
-  scheduleAlerts()
+  resumeRefresh()
+}
+
+/* 手机浏览器从后台 / bfcache 恢复时不一定触发 visibilitychange，pageshow / online 也补一次刷新 */
+function handlePageshow(e) {
+  if (e && e.persisted) resumeRefresh()
+}
+
+function handleOnline() {
+  resumeRefresh()
 }
 
 watch(active, (tab) => {
@@ -275,6 +297,8 @@ onMounted(() => {
     now.value = new Date()
   }, 1000)
   document.addEventListener('visibilitychange', handleVisibility)
+  window.addEventListener('pageshow', handlePageshow)
+  window.addEventListener('online', handleOnline)
   loadDashboard({ silent: false }).then(() => {
     pollQuotes()
     pollAlerts()
@@ -290,6 +314,8 @@ onBeforeUnmount(() => {
   clearTimeout(alertTimer)
   clearInterval(clockTimer)
   document.removeEventListener('visibilitychange', handleVisibility)
+  window.removeEventListener('pageshow', handlePageshow)
+  window.removeEventListener('online', handleOnline)
 })
 </script>
 
@@ -344,6 +370,7 @@ onBeforeUnmount(() => {
           :quotes="quotes"
           :quote-at="quoteAt"
           :polling="polling"
+          :stale="quoteStale"
         />
 
         <EdgeView v-else-if="active === 'edge'" :dashboard="dashboard" />
