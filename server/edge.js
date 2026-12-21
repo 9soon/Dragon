@@ -41,7 +41,7 @@ const {
   ensureReversalWatch
 } = require('./reversal-watch')
 const { recordReversalSignals, peekRecAuditCache } = require('./rec-ledger')
-const { buildMainline } = require('./mainline')
+const { buildMainline, clusterOf } = require('./mainline')
 const { getClusterCatalysts, getTopNews, ensureNews, newsMeta } = require('./news')
 const {
   peekPromotionCalibration,
@@ -3185,6 +3185,7 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
       alertBoardReady: false,
       reversalBoard: [],
       sectorStrong: [],
+      auctionAnalysis: auctionAnalysisIdle(stage.key),
       premarket,
       spillBoard: [],
       spillMeta: spillEmptyMeta(stage.key, '非交易时段不计算板块溢出；只在 9:25–9:30 竞价定稿后生成。'),
@@ -3838,6 +3839,14 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     tradeDate,
     now
   })
+  /* 早盘竞价异动：9:20 锁单 / 9:25 定稿按主线方向汇总异动；9:30 后由路由回放 9:25 快照 */
+  const auctionAnalysis = buildAuctionAnalysis(primaryStrong, {
+    stage,
+    tradeDate,
+    now,
+    latestIsToday,
+    prevByCode: latestIsToday ? prevByCode : null
+  })
   const sectorStrongByKey = new Map(sectorStrong.map((s) => [s.sectorKey, s]))
   const annotateSectorSeal = (rows) =>
     (rows || []).map((r) => {
@@ -3926,6 +3935,9 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     notes.push(
       '「竞价强势板块」按同板块 ≥2 只核心贴在涨停价统计（竞价额 ≥500 万），9:20 锁单后才显示；它只说明板块资金态度，不等于三关通过，也不改变空仓结论。'
     )
+    notes.push(
+      `「早盘竞价异动」按主线方向（与盘前主线卡同一套行业归类）汇总：同方向 ≥2 只出现竞价涨停、高开 ≥${AA_MID_GAP_PCT}%（≥${AA_BIG_GAP_PCT}% 加权）、竞价爆量（≥2000 万且 ≥昨日成交 ${AA_BURST_RATIO}%；缺昨日成交的扫描票按 ≥3000 万）、水下弱转强之一才上榜；昨板 = 昨日涨停股。9:25 定稿后落快照，盘中只读回放；只做方向解读，不是买点。`
+    )
   }
   notes.push(
     '尾盘超预期只在 14:30–15:00 计算：只筛今天没涨停、仍在低位/中位、收盘走强、板块有涨停核心的票，最多 3 只；它不是隔夜三强，也不进入条件单草稿。'
@@ -3972,6 +3984,7 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
     alertBoard,
     reversalBoard,
     sectorStrong,
+    auctionAnalysis,
     premarket,
     spillBoard: spill.board,
     spillMeta: spill.meta,
@@ -5291,6 +5304,413 @@ function buildSectorStrong(items, { stage, sectorByKey, tradeDate, now } = {}) {
     })
 }
 
+/* ------------------------------------------------------------------ *
+ * 早盘竞价异动分析：9:20 锁单 / 9:25 定稿后，按主线方向汇总竞价异动
+ * 只回答“竞价完后哪些方向异动强势、强在哪”，不是买点，不改变三关与空仓结论
+ * ------------------------------------------------------------------ */
+
+const AA_STAGE_KEYS = ['locked', 'final']
+const AA_BIG_GAP_PCT = 5
+const AA_MID_GAP_PCT = 3
+const AA_BURST_RATIO = 5
+const AA_BURST_MIN_AMOUNT = 2e7
+const AA_BURST_ABS_AMOUNT = 3e7
+const AA_PREV_PREMIUM_PCT = 3
+const AA_MIN_ANOMALIES = 2
+const AA_TOP_DIRECTIONS = 4
+const AA_TOP_STOCKS = 3
+const AA_TOP_LONERS = 3
+const AA_WEIGHTS = { limit: 0.4, gap: 0.25, money: 0.22, special: 0.13 }
+const AA_FORMULA =
+  '异动分 = 竞价涨停 40% + 高开 25% + 资金 22% + 弱转强/昨板溢价 13%，各分项满分 100'
+const AA_ZERO_COUNTS = {
+  limitOpen: 0,
+  bigGap: 0,
+  midGap: 0,
+  burst: 0,
+  weakToStrong: 0,
+  prevPremium: 0,
+  prevPool: 0
+}
+
+function aaThresholds() {
+  return {
+    bigGapPct: AA_BIG_GAP_PCT,
+    midGapPct: AA_MID_GAP_PCT,
+    burstRatio: AA_BURST_RATIO,
+    burstMinAmount: AA_BURST_MIN_AMOUNT,
+    burstAbsAmount: AA_BURST_ABS_AMOUNT,
+    prevPremiumPct: AA_PREV_PREMIUM_PCT,
+    minAnomalies: AA_MIN_ANOMALIES
+  }
+}
+
+/* 非统计阶段 / 快照缺失时的占位：明确说“为什么没有”，不拿盘中数据冒充竞价 */
+function auctionAnalysisIdle(stageKey, note) {
+  const key = stageKey || 'off'
+  let text = note || ''
+  if (!text) {
+    if (key === 'trial') {
+      text = '9:15–9:20 允许撤单，挂单可以撤了再挂，不统计竞价异动；9:20 锁单后再看。'
+    } else if (key === 'intraday') {
+      text = '盘中不重新统计竞价异动：只回放当日 9:25 定稿快照；快照缺失时不事后补算。'
+    } else if (key === 'preopen') {
+      text = '竞价未开始：9:20 锁单后统计当日竞价异动，9:25 定稿后落快照供盘中回看。'
+    } else {
+      text = '非交易时段：竞价异动只在 9:20–9:30 统计并落快照，不事后补算。'
+    }
+  }
+  return {
+    ready: false,
+    live: false,
+    snapshot: false,
+    frozen: false,
+    stageKey: key,
+    phaseLabel: '',
+    tradeDate: null,
+    at: null,
+    time: null,
+    sample: 0,
+    anomalies: 0,
+    directionCount: 0,
+    lonerCount: 0,
+    counts: { ...AA_ZERO_COUNTS },
+    directions: [],
+    loners: [],
+    read: '',
+    formula: AA_FORMULA,
+    thresholds: aaThresholds(),
+    note: text
+  }
+}
+
+/* 回放：把 9:25 定稿快照里的竞价异动改写成只读回顾，不重新计算 */
+function replayAuctionAnalysis(
+  analysis,
+  { hh = '9:25', intraday = false, frozen = false, dateLabel = '' } = {}
+) {
+  if (!analysis || !analysis.ready) return null
+  return {
+    ...analysis,
+    live: false,
+    snapshot: true,
+    frozen: !!frozen,
+    phaseLabel: `${hh} 定稿快照`,
+    note: intraday
+      ? `${hh} 定稿快照，盘中只读回顾：竞价强不等于开盘强，9:30 后承接才决定是否参与；本模块不改变严格三关与空仓结论。`
+      : `${hh} 定稿快照回顾（${dateLabel || '上一交易日'}）：竞价强不等于开盘强；下一交易日 9:20 锁单后重新统计当日竞价异动。`
+  }
+}
+
+function aaPublicStock(s) {
+  return {
+    code: s.code,
+    name: s.name,
+    industry: s.industry,
+    pct: s.pct,
+    amount: s.amount,
+    amountRatio: s.amountRatio,
+    limitOpen: s.limitOpen,
+    burst: s.burst,
+    weakToStrong: s.weakToStrong,
+    prevBoard: s.prevBoard || 0,
+    tags: s.tags || []
+  }
+}
+
+function buildAuctionAnalysis(
+  items,
+  { stage, tradeDate, now, latestIsToday = false, prevByCode = null } = {}
+) {
+  const stageKey = (stage && stage.key) || 'off'
+  if (!AA_STAGE_KEYS.includes(stageKey)) return auctionAnalysisIdle(stageKey)
+  const stamp = now || beijingNow()
+  const prevMap = prevByCode instanceof Map ? prevByCode : new Map()
+  const list = (Array.isArray(items) ? items : []).filter(
+    (x) => x && x.code && x.pct != null && !x.tailScan
+  )
+  const counts = { ...AA_ZERO_COUNTS }
+  const rows = []
+
+  for (const x of list) {
+    const pct = num(x.pct, null)
+    if (pct == null) continue
+    const amount = x.amount != null ? num(x.amount, null) : null
+    const amountRatio = x.amountRatio != null ? num(x.amountRatio, null) : null
+    const limitOpen = x.sealed === true
+    /* 竞价爆量：≥2000 万且 ≥昨日成交 5%；全市场扫描票缺昨日成交额，按 ≥3000 万绝对额计。
+       竞价翻绿只算放量分歧，不计“强势异动” */
+    const burstRaw =
+      amount != null &&
+      amount >= AA_BURST_MIN_AMOUNT &&
+      ((amountRatio != null && amountRatio >= AA_BURST_RATIO) ||
+        (amountRatio == null && amount >= AA_BURST_ABS_AMOUNT))
+    const burst = burstRaw && pct >= 0
+    const bigGap = !limitOpen && pct >= AA_BIG_GAP_PCT
+    const midGap = !limitOpen && pct >= AA_MID_GAP_PCT && pct < AA_BIG_GAP_PCT
+    const weakToStrong = !!(x.path && x.path.weakToStrong)
+
+    /* 昨板：锁单时涨停池还是昨日；9:25 后池子可能已切成今日，用昨日池 + 连板数还原“昨日涨停” */
+    const prevInPool = latestIsToday ? prevMap.get(x.code) || null : null
+    const fromPrevPool = latestIsToday
+      ? !!prevInPool || (!!x.fromPool && num(x.lbc, 0) >= 2)
+      : !!x.fromPool
+    let prevBoard = 0
+    if (fromPrevPool) {
+      if (latestIsToday) {
+        prevBoard = x.fromPool
+          ? Math.max(1, num(x.lbc, 0) - 1)
+          : Math.max(1, num(prevInPool && prevInPool.lbc, 1))
+      } else {
+        prevBoard = Math.max(1, num(x.lbc, 1))
+      }
+    }
+    const prevPremium = fromPrevPool && pct >= AA_PREV_PREMIUM_PCT
+    const anomaly = limitOpen || bigGap || midGap || burst || weakToStrong
+
+    if (limitOpen) counts.limitOpen += 1
+    if (bigGap) counts.bigGap += 1
+    if (midGap) counts.midGap += 1
+    if (burst) counts.burst += 1
+    if (weakToStrong) counts.weakToStrong += 1
+    if (prevPremium) counts.prevPremium += 1
+    if (fromPrevPool) counts.prevPool += 1
+
+    const tags = []
+    if (limitOpen) tags.push('竞价涨停')
+    if (bigGap) tags.push(`高开≥${AA_BIG_GAP_PCT}%`)
+    if (midGap) tags.push(`高开${AA_MID_GAP_PCT}–${AA_BIG_GAP_PCT}%`)
+    if (burst) tags.push('竞价爆量')
+    if (weakToStrong) tags.push('水下弱转强')
+    if (prevBoard >= 2) tags.push(`昨${prevBoard}板`)
+    else if (prevBoard === 1) tags.push('昨板')
+
+    const rawIndustry = String(x.industry || '').trim()
+    const rawSector = String(x.sector || '').trim()
+    const industry = rawIndustry || (rawSector && rawSector !== '未分类' ? rawSector : '') || '未分类'
+    const cluster = clusterOf(industry)
+    const isOther = cluster.key === 'other'
+    const groupKey = industry === '未分类' ? null : isOther ? `other:${industry}` : cluster.key
+    const groupLabel = industry === '未分类' ? '未分类' : isOther ? industry : cluster.label
+
+    rows.push({
+      code: x.code,
+      name: x.name || x.code,
+      industry,
+      pct: round(pct, 2),
+      amount,
+      amountRatio: amountRatio == null ? null : round(amountRatio, 2),
+      limitOpen,
+      bigGap,
+      midGap,
+      burst,
+      weakToStrong,
+      prevBoard,
+      fromPrevPool,
+      prevPremium,
+      anomaly,
+      isCore: anomaly ? isSpillCore(x) : false,
+      tags,
+      groupKey,
+      groupLabel
+    })
+  }
+
+  const groups = new Map()
+  for (const s of rows) {
+    if (!s.groupKey) continue
+    if (!groups.has(s.groupKey)) {
+      groups.set(s.groupKey, {
+        key: s.groupKey,
+        label: s.groupLabel,
+        clusterKey: s.groupKey.startsWith('other:') ? 'other' : s.groupKey,
+        isOther: s.groupKey.startsWith('other:'),
+        members: []
+      })
+    }
+    groups.get(s.groupKey).members.push(s)
+  }
+
+  const qualified = []
+  const qualifiedKeys = new Set()
+  for (const g of groups.values()) {
+    const members = g.members
+    const anomalies = members.filter((m) => m.anomaly)
+    if (anomalies.length < AA_MIN_ANOMALIES) continue
+    const limitCount = anomalies.filter((m) => m.limitOpen).length
+    const coreCount = anomalies.filter((m) => m.isCore).length
+    const bigGapCount = anomalies.filter((m) => m.bigGap).length
+    const midGapCount = anomalies.filter((m) => m.midGap).length
+    const burstCount = anomalies.filter((m) => m.burst).length
+    const weakCount = anomalies.filter((m) => m.weakToStrong).length
+    const prevPremiumCount = anomalies.filter((m) => m.prevPremium).length
+    const prevMembers = members.filter((m) => m.fromPrevPool)
+    const poolAvgPct = prevMembers.length
+      ? round(prevMembers.reduce((a, m) => a + num(m.pct, 0), 0) / prevMembers.length, 2)
+      : null
+    const amountSum = anomalies.reduce((a, m) => a + num(m.amount, 0), 0)
+    const maxAmount = Math.max(...anomalies.map((m) => num(m.amount, 0)), 0)
+    const maxPct = Math.max(...anomalies.map((m) => num(m.pct, 0)))
+
+    const limitPart = Math.min(100, limitCount * 50)
+    const gapPart = Math.min(100, bigGapCount * 40 + midGapCount * 18)
+    let moneyBase = 0
+    if (amountSum >= 3e8) moneyBase = 100
+    else if (amountSum >= 1.5e8) moneyBase = 86
+    else if (amountSum >= 8e7) moneyBase = 72
+    else if (amountSum >= 4e7) moneyBase = 58
+    else if (amountSum >= 2e7) moneyBase = 44
+    else if (amountSum >= 1e7) moneyBase = 30
+    else if (amountSum > 0) moneyBase = 16
+    const moneyPart = Math.min(100, moneyBase + burstCount * 8)
+    const specialPart = Math.min(100, weakCount * 45 + prevPremiumCount * 15)
+    const score = Math.round(
+      clamp(
+        limitPart * AA_WEIGHTS.limit +
+          gapPart * AA_WEIGHTS.gap +
+          moneyPart * AA_WEIGHTS.money +
+          specialPart * AA_WEIGHTS.special,
+        0,
+        99
+      )
+    )
+
+    const tags = []
+    if (limitCount) tags.push(`竞价涨停 ×${limitCount}`)
+    if (coreCount >= SPILL_TRIGGER_CORES) tags.push(`核心贴板 ${coreCount} 只`)
+    if (bigGapCount) tags.push(`高开≥${AA_BIG_GAP_PCT}% ×${bigGapCount}`)
+    if (midGapCount) tags.push(`高开${AA_MID_GAP_PCT}–${AA_BIG_GAP_PCT}% ×${midGapCount}`)
+    if (burstCount) tags.push(`竞价爆量 ×${burstCount}`)
+    if (weakCount) tags.push(`水下弱转强 ×${weakCount}`)
+    if (prevPremiumCount) tags.push(`昨板溢价 ×${prevPremiumCount}`)
+
+    const briefParts = []
+    if (limitCount) briefParts.push(`${limitCount} 只竞价涨停`)
+    if (bigGapCount) briefParts.push(`${bigGapCount} 只高开≥${AA_BIG_GAP_PCT}%`)
+    if (burstCount) briefParts.push(`${burstCount} 只竞价爆量`)
+    if (weakCount) briefParts.push(`${weakCount} 只水下弱转强`)
+    if (prevPremiumCount) briefParts.push(`${prevPremiumCount} 只昨板溢价`)
+    const brief = briefParts.slice(0, 2).join('、') || `${anomalies.length} 只异动`
+
+    const indMap = new Map()
+    for (const m of anomalies) indMap.set(m.industry, (indMap.get(m.industry) || 0) + 1)
+    const industries = Array.from(indMap.entries())
+      .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      .map((e) => e[0])
+
+    const stocks = anomalies
+      .slice()
+      .sort(
+        (a, b) =>
+          Number(b.limitOpen) - Number(a.limitOpen) ||
+          Number(b.weakToStrong) - Number(a.weakToStrong) ||
+          Number(b.bigGap) - Number(a.bigGap) ||
+          num(b.amount, 0) - num(a.amount, 0)
+      )
+      .slice(0, AA_TOP_STOCKS)
+      .map(aaPublicStock)
+
+    qualified.push({
+      key: g.key,
+      label: g.label,
+      clusterKey: g.clusterKey,
+      isOther: g.isOther,
+      score,
+      tags,
+      brief,
+      stockCount: members.length,
+      anomalyCount: anomalies.length,
+      limitCount,
+      coreCount,
+      bigGapCount,
+      midGapCount,
+      burstCount,
+      weakCount,
+      prevPremiumCount,
+      prevPoolCount: prevMembers.length,
+      poolAvgPct,
+      amountSum,
+      maxAmount,
+      maxPct: round(maxPct, 2),
+      industries,
+      stocks
+    })
+    qualifiedKeys.add(g.key)
+  }
+
+  qualified.sort(
+    (a, b) =>
+      b.score - a.score ||
+      b.limitCount - a.limitCount ||
+      b.bigGapCount - a.bigGapCount ||
+      b.amountSum - a.amountSum ||
+      (a.label < b.label ? -1 : a.label > b.label ? 1 : 0)
+  )
+  const directionCount = qualified.length
+  const directions = qualified.slice(0, AA_TOP_DIRECTIONS).map((d, i) => ({ ...d, rank: i + 1 }))
+
+  /* 单点异动：所在方向异动不足 2 只，但个股本身够强（涨停开 / 高开≥5% / 水下弱转强 / 爆量且涨幅≥3%） */
+  const lonerAll = rows.filter(
+    (m) =>
+      m.anomaly &&
+      !qualifiedKeys.has(m.groupKey) &&
+      (m.limitOpen || m.bigGap || m.weakToStrong || (m.burst && m.pct >= AA_MID_GAP_PCT))
+  )
+  lonerAll.sort(
+    (a, b) =>
+      Number(b.limitOpen) - Number(a.limitOpen) ||
+      Number(b.bigGap) - Number(a.bigGap) ||
+      Number(b.weakToStrong) - Number(a.weakToStrong) ||
+      num(b.amount, 0) - num(a.amount, 0)
+  )
+  const loners = lonerAll.slice(0, AA_TOP_LONERS).map(aaPublicStock)
+
+  let read = ''
+  if (directions.length) {
+    const topD = directions[0]
+    read = `竞价最强方向：${topD.label}（异动分 ${topD.score}，${topD.brief}）`
+    const second = directions[1]
+    if (second) read += `；其次 ${second.label}（${second.score} 分）`
+    read += '。'
+  } else if (lonerAll.length) {
+    const names = loners.map((s) => s.name).join('、')
+    read = `竞价没有成方向的异动：只有 ${names}${
+      lonerAll.length > loners.length ? ` 等 ${lonerAll.length} 只` : ''
+    }单点强势，不算板块性机会。`
+  } else {
+    read = '竞价没有成方向的异动：没有任何方向出现 ≥2 只异动个股，不硬凑，空仓也是结论。'
+  }
+
+  const phaseLabel = stageKey === 'locked' ? '9:20 锁单' : '9:25 定稿'
+  const note =
+    stageKey === 'locked'
+      ? '9:20–9:25 不可撤单，锁单后即时统计；9:25 定稿前撮合价仍可能变化，9:30 后承接才决定是否参与。'
+      : '9:25 竞价定稿统计。竞价强只是起点：一字买不到、高开也可能兑现，9:30 后承接才决定是否参与。'
+
+  return {
+    ready: true,
+    live: true,
+    snapshot: false,
+    frozen: false,
+    stageKey,
+    phaseLabel,
+    tradeDate: tradeDate || null,
+    at: new Date().toISOString(),
+    time: hhmm(stamp),
+    sample: rows.length,
+    anomalies: rows.filter((m) => m.anomaly).length,
+    directionCount,
+    lonerCount: lonerAll.length,
+    counts,
+    directions,
+    loners,
+    read,
+    formula: AA_FORMULA,
+    thresholds: aaThresholds(),
+    note
+  }
+}
+
 async function buildSpillBoard(
   items,
   {
@@ -6333,6 +6753,9 @@ module.exports = {
   buildReversalBoard,
   buildSpillBoard,
   buildSectorStrong,
+  buildAuctionAnalysis,
+  auctionAnalysisIdle,
+  replayAuctionAnalysis,
   buildTailBoard,
   tailBoardFromSnapshot,
   readTailSnapshot,

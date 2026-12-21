@@ -48,6 +48,8 @@ const {
 const {
   buildAuction,
   buildAuctionAlerts,
+  auctionAnalysisIdle,
+  replayAuctionAnalysis,
   tailBoardFromSnapshot,
   buildOvernight,
   buildReviewPlan,
@@ -789,6 +791,10 @@ function readSpillFinalSnapshot(tradeDate) {
           payload = {
             board: snap.spillBoard,
             meta: snap.spillMeta,
+            analysis:
+              snap.auctionAnalysis && snap.auctionAnalysis.ready
+                ? snap.auctionAnalysis
+                : null,
             capturedAt: snap.capturedAt || null,
             time: file.slice(tradeDate.length + 1, tradeDate.length + 5)
           }
@@ -958,25 +964,49 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/auction') {
       const data = await getSharedAuction()
       let payload = data
-      if (
-        data &&
-        data.active &&
-        data.intraday &&
-        !(Array.isArray(data.spillBoard) && data.spillBoard.length)
-      ) {
-        const snap = readSpillFinalSnapshot(data.tradeDate)
-        if (snap) {
-          const hh = snap.time
-            ? `${snap.time.slice(0, 2)}:${snap.time.slice(2)}`
-            : '9:25'
-          payload = {
-            ...data,
-            spillBoard: snap.board,
-            spillMeta: {
-              ...snap.meta,
-              ready: false,
-              snapshot: true,
-              note: `${hh} 定稿快照，盘中只跟踪失效、不再新增：9:30 后跌破竞价价、或板块核心炸板，按失效处理。`
+      if (data) {
+        const isLiveIntraday = !!(data.active && data.intraday)
+        const needSpillReplay =
+          isLiveIntraday && !(Array.isArray(data.spillBoard) && data.spillBoard.length)
+        /* 竞价页的早盘竞价异动：竞价阶段用实时统计；盘中与盘后只回放 9:25 定稿快照，缺失就明说，不事后补算 */
+        const needAnalysisReplay = isLiveIntraday || !data.active
+        if (needSpillReplay || needAnalysisReplay) {
+          const snap = readSpillFinalSnapshot(data.tradeDate)
+          const hh = snap && snap.time ? `${snap.time.slice(0, 2)}:${snap.time.slice(2)}` : '9:25'
+          if (snap && needSpillReplay) {
+            payload = {
+              ...payload,
+              spillBoard: snap.board,
+              spillMeta: {
+                ...snap.meta,
+                ready: false,
+                snapshot: true,
+                note: `${hh} 定稿快照，盘中只跟踪失效、不再新增：9:30 后跌破竞价价、或板块核心炸板，按失效处理。`
+              }
+            }
+          }
+          if (needAnalysisReplay) {
+            const replayed =
+              snap && snap.analysis
+                ? replayAuctionAnalysis(snap.analysis, {
+                    hh,
+                    intraday: isLiveIntraday,
+                    frozen: !!(data.stage && data.stage.frozen),
+                    dateLabel: data.tradeDateLabel || data.tradeDate || '上一交易日'
+                  })
+                : null
+            if (replayed) {
+              payload = { ...payload, auctionAnalysis: replayed }
+            } else if (isLiveIntraday) {
+              payload = {
+                ...payload,
+                auctionAnalysis: auctionAnalysisIdle(
+                  'intraday',
+                  snap
+                    ? `${hh} 定稿快照未记录竞价异动（旧版快照），不事后补算；下一交易日 9:20 起自动生成。`
+                    : '当日 9:25 定稿快照缺失，不事后补算；下一交易日 9:20 起自动生成。'
+                )
+              }
             }
           }
         }
@@ -1163,6 +1193,7 @@ server.listen(PORT, '0.0.0.0', () => {
             reversalBoard: auction.reversalBoard,
             spillBoard: auction.spillBoard,
             spillMeta: auction.spillMeta,
+            auctionAnalysis: auction.auctionAnalysis || null,
             alertFunnel: auction.alertFunnel,
             candidates: (auction.candidates || []).slice(0, 8).map((x) => ({
               code: x.code,

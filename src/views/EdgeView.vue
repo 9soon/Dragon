@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ScoreRing from '../components/ScoreRing.vue'
 import AlertRecommendations from '../components/AlertRecommendations.vue'
 import PremarketCards from '../components/PremarketCards.vue'
+import AuctionAnomaly from '../components/AuctionAnomaly.vue'
 import MiniTrend from '../components/MiniTrend.vue'
 import { getAuction, getDragonProfile, getOvernight } from '../lib/api'
 import { catalystType, isCatalystValid, useCatalysts } from '../lib/catalysts'
@@ -188,6 +189,8 @@ const auctionActive = computed(() => !!(auction.value && auction.value.active))
 const auctionIsIntraday = computed(() => !!(auction.value && auction.value.intraday))
 /* 盘前主线卡：昨日收盘聚类 + 今日竞价 + 新闻线索；盘中不渲染 */
 const premarket = computed(() => (auction.value && auction.value.premarket) || null)
+/* 早盘竞价异动：9:20 锁单 / 9:25 定稿按主线方向统计；盘中与盘后回放 9:25 定稿快照 */
+const auctionAnalysis = computed(() => (auction.value && auction.value.auctionAnalysis) || null)
 
 /* 尾盘超预期：14:30–15:00 的中低位未涨停明日观察榜，和隔夜三强分开 */
 const tailBoard = computed(() => (auction.value && auction.value.tail) || null)
@@ -833,6 +836,8 @@ onBeforeUnmount(() => {
           <span class="chip chip--warn">画像构建中</span>
           <p>老龙头画像还在回溯历史样本，当前画像匹配只使用基础规则。</p>
         </div>
+
+        <AuctionAnomaly v-if="auctionAnalysis" :analysis="auctionAnalysis" />
 
         <PremarketCards v-if="premarket" :premarket="premarket" />
 
