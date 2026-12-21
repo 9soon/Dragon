@@ -8,6 +8,10 @@
  *            9:30 后只回放当日 9:25 定稿快照，缺失就明说「未记录、不事后补算」。
  *            公开行情拿不到开盘啦「涨停委买额」里的逐价委托明细（未在涨停价成交的那部分涨停价买单），
  *            本模块不冒充那个数。
+ *            竞价栏下方另有「竞价弱转强」排序（tabs.auction.weak）：读 auction-path 的 9:15–9:30 路径留痕，
+ *            记录到最低 ≤ -1%、最新 ≥ +2%、拉升 ≥ 3 点的个股按拉升点数从高到低排；竞价 / 9:25 同步期
+ *            本模块也会把每帧行情写进路径（与竞价页共用同一份记录），页面约 1 秒刷新；盘后只回放、
+ *            没记录就空着不补算。
  *   即将涨停 盘中距涨停 ≤2% 且尚未封板的贴板股；收盘后改看今日炸板池（曾涨停未封住）。
  *   风向标   上一交易日 2 板以上高标今日表现：竞价涨幅（开盘价 vs 昨收，9:25 定稿价就是开盘价）、
  *            现价、晋级（今日涨停池）/ 炸板（今日炸板池）/ 断板。
@@ -43,6 +47,7 @@ const {
   scanMarketLeaders,
   tencentQuotes
 } = require('./eastmoney')
+const { recordAuctionPath, weakToStrongBoard, flushAuctionPath } = require('./auction-path')
 
 const CACHE_DIR = path.join(__dirname, '..', '.cache')
 const DABAN_DIR = path.join(CACHE_DIR, 'daban')
@@ -51,8 +56,13 @@ const AUCTION_ROW_CAP = 40
 const VANE_CAP = 20
 const SOON_CAP = 20
 const ZB_CAP = 40
+const WEAK_ROW_CAP = 20
 /* 竞价 / 盘中实时行情缓存最多容忍 500ms 旧数据（腾讯默认 800ms），刷新节奏才能压到约 1 秒 */
 const LIVE_QUOTE_MAX_AGE = 500
+const WEAK_FOOT =
+  '弱转强 = 9:15–9:30 竞价路径里「记录到的最低涨幅 ≤ -1%、最新涨幅 ≥ +2%、拉升 ≥ 3 个百分点」（拉升 = 最新涨幅 − 最低涨幅）。' +
+  '路径来自竞价期间每次轮询的真实快照（打板页或竞价页在线时约 1 秒记一次），样本数 = 该股当日实际记录次数；没被采样到的时段不知道，不补算、不事后用 K 线或收盘价倒推。' +
+  '按拉升点数从高到低排序，同拉升比最新涨幅，再比竞价额。路径只是观察证据，不单独构成买入条件，不改变严格三关。'
 
 function mmdd(stamp) {
   if (!stamp || String(stamp).length !== 8) return ''
@@ -357,6 +367,55 @@ function vaneRowsFrom({ base, quotesByCode, todaySet, zbSet, phaseKey, cursor, s
   return rows
 }
 
+/**
+ * 竞价弱转强榜行：输入 auction-path 的 weakToStrongBoard 结果，补齐板块 / 连板标签。
+ * 只有实时阶段（竞价 / 9:25 同步期）才附带腾讯行情换手；回放阶段不拿收盘价、收盘换手来补，
+ * 只展示路径里真实记录到的涨幅轨迹（最低 → 最新、时点、样本数、竞价额）。
+ */
+function weakRowsFrom({ board, metaByCode, quotesByCode, live = false, cap = WEAK_ROW_CAP } = {}) {
+  const out = []
+  for (const w of (board && board.rows) || []) {
+    if (!w || !w.code || !isMainBoard(w.code)) continue
+    const meta = (metaByCode && metaByCode.get(w.code)) || {}
+    const q = live && quotesByCode ? quotesByCode.get(w.code) : null
+    /* 只认当日行情：旧日期行情（停牌 / 缓存残留）的换手不留用 */
+    const fresh = !!(q && (!board.date || q.quoteDate === board.date))
+    const turnover =
+      fresh && q.turnover != null && Number.isFinite(Number(q.turnover)) ? round(Number(q.turnover), 2) : null
+    out.push({
+      code: w.code,
+      secid: secidOf(w.code, meta.market),
+      name: w.name || meta.name || w.code,
+      sector: meta.sector || meta.industry || '',
+      lbc: Number(meta.lbc) || 0,
+      lbcBase: meta.lbcBase || '',
+      lbcLabel: lbcLabelOf(meta.lbc, meta.lbcBase),
+      firstPct: w.firstPct,
+      minPct: w.minPct,
+      maxPct: w.maxPct,
+      lastPct: w.lastPct,
+      pull: w.pull,
+      minAt: w.minAt || '',
+      maxAt: w.maxAt || '',
+      lastAt: w.lastAt || '',
+      firstAt: w.firstAt || '',
+      lastAmount: w.lastAmount == null ? null : Number(w.lastAmount),
+      maxAmount: w.maxAmount == null ? null : Number(w.maxAmount),
+      samples: Number(w.samples) || 0,
+      spanMin: Number(w.spanMin) || 0,
+      fromOpen: !!w.fromOpen,
+      turnover
+    })
+  }
+  out.sort(
+    (a, b) =>
+      (Number(b.pull) || 0) - (Number(a.pull) || 0) ||
+      (Number(b.lastPct) || 0) - (Number(a.lastPct) || 0) ||
+      (Number(b.lastAmount) || 0) - (Number(a.lastAmount) || 0)
+  )
+  return cap > 0 ? out.slice(0, cap) : out
+}
+
 /* ---------------- 落盘读写 ---------------- */
 
 function snapshotFile(date) {
@@ -550,6 +609,20 @@ async function buildDaban({ dashboard, now = beijingNow() } = {}) {
     if (q && q.code && !quotesByCode.has(q.code)) quotesByCode.set(q.code, q)
   }
 
+  /* 5.1) 9:15–9:30 路径留痕：竞价 / 9:25 定稿同步期把这一帧行情写进 auction-path（与竞价页共用同一份记录），
+     只开打板页时弱转强也有约 1 秒粒度的路径样本；非竞价时段不记，盘中没有路径 */
+  if (key === 'auction' || key === 'waiting') {
+    const stageKey = key === 'waiting' ? 'final' : market.mins < 9 * 60 + 20 ? 'trial' : 'locked'
+    const pathLive = []
+    for (const q of quotesByCode.values()) {
+      if (!q || !q.code || q.pct == null) continue
+      if (q.quoteDate !== cursor) continue
+      if (!isMainBoard(q.code) || isStName(q.name)) continue
+      pathLive.push({ code: q.code, name: q.name, pct: q.pct, amount: q.amount == null ? null : q.amount })
+    }
+    recordAuctionPath(cursor, pathLive, { key: stageKey })
+  }
+
   /* 6) 竞价栏：竞价中实时统计；9:25–9:30 定稿；其余时段只回放 9:25 定稿快照 */
   const auctionDate = key === 'preopen' ? lastTradingStamp(now, 1) : cursor
   const histSnap = readLatestSnapshotBefore(auctionDate)
@@ -654,6 +727,43 @@ async function buildDaban({ dashboard, now = beijingNow() } = {}) {
         rows: []
       }
     }
+  }
+
+  /* 6.1) 竞价弱转强（观察层）：直接读 9:15–9:30 路径留痕，不另算一套指标。
+     竞价 / 9:25 同步期是实时榜（6 步之前刚把这一帧行情写进路径，最新涨幅与行情同步）；
+     盘中 / 盘后 / 盘前只回放路径文件里真实记录到的样本，没记录就明说，不事后补算。 */
+  const weakLive = key === 'auction' || key === 'waiting'
+  const weakBoard = weakToStrongBoard(auctionDate, WEAK_ROW_CAP)
+  const weakRows = weakRowsFrom({
+    board: weakBoard,
+    metaByCode,
+    quotesByCode: weakLive ? quotesByCode : null,
+    live: weakLive,
+    cap: WEAK_ROW_CAP
+  })
+  const weakSameDay = auctionDate === today
+  auctionTab.weak = {
+    key: 'weak',
+    label: '竞价弱转强',
+    state: weakLive ? 'live' : weakBoard.pathCount > 0 ? 'snapshot' : 'idle',
+    count: weakRows.length,
+    pathCount: weakBoard.pathCount,
+    dateLabel: mmdd(auctionDate),
+    phaseLabel: weakLive
+      ? key === 'waiting'
+        ? auctionTab.synced
+          ? '9:25 定稿路径'
+          : '9:25 定稿同步中 · 路径实时'
+        : auctionTab.trial
+          ? '竞价路径实时 · 试撮可撤单'
+          : '竞价路径实时 · 9:20 后不可撤单'
+      : weakBoard.pathCount > 0
+        ? weakSameDay
+          ? '今日竞价路径回放'
+          : '上一交易日竞价路径回放'
+        : '未记录',
+    foot: WEAK_FOOT,
+    rows: weakRows
   }
 
   /* 7) 即将涨停栏：盘中贴板实时；收盘后改看今日炸板池 */
@@ -910,6 +1020,8 @@ async function recordDabanTick({ dashboard, now, data } = {}) {
     }
   }
   writeSnapshot(today, snap)
+  /* 9:25 定稿已写盘：顺手把 auction-path 里节流未落盘的路径样本立刻刷盘，弱转强回放不缺最后几秒 */
+  if (market.key === 'waiting' && tabA.synced) flushAuctionPath()
   return snap
 }
 
@@ -922,6 +1034,7 @@ module.exports = {
   zbRowsFromPool,
   limitUpRowsFromPool,
   vaneRowsFrom,
+  weakRowsFrom,
   isMainBoard,
   mmdd,
   lastTradingStamp

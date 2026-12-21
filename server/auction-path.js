@@ -18,6 +18,8 @@ const { beijingNow, hhmm, round, is20cmCode, isBseCode } = require('./util')
  *  - pull    = lastPct - lowPct（从最低点拉起的点数）
  *  - weakToStrong = 最低 ≤ -1% 且最新 ≥ +2% 且拉升 ≥ 3 点
  * 路径是观察证据，不单独构成买入条件，也不改严格三关。
+ * 打板竞价栏的「竞价弱转强」排序读 weakToStrongBoard：只认路径里真实记录到的样本，
+ * 没记录到就空着，不事后用 K 线 / 收盘价倒推；盘前回放上一交易日时只读盘、不覆盖内存里的当日路径。
  */
 
 const CACHE_DIR = path.join(__dirname, '..', '.cache')
@@ -34,37 +36,63 @@ function dayFile(day) {
   return path.join(CACHE_DIR, `auction-path-${day}.json`)
 }
 
-function loadDay(day) {
-  if (!day || currentDay === day) return
-  currentDay = day
-  paths = new Map()
-  dirty = false
+function normalizeRow(row) {
+  return {
+    code: String(row.code),
+    name: String(row.name || ''),
+    firstPct: Number(row.firstPct) || 0,
+    minPct: Number(row.minPct) || 0,
+    maxPct: Number(row.maxPct) || 0,
+    lastPct: Number(row.lastPct) || 0,
+    firstAmount: row.firstAmount == null ? null : Number(row.firstAmount),
+    lastAmount: row.lastAmount == null ? null : Number(row.lastAmount),
+    maxAmount: row.maxAmount == null ? null : Number(row.maxAmount),
+    samples: Number(row.samples) || 0,
+    firstAt: String(row.firstAt || ''),
+    minAt: String(row.minAt || ''),
+    maxAt: String(row.maxAt || ''),
+    lastAt: String(row.lastAt || '')
+  }
+}
+
+function parseDayInto(day, into) {
   try {
     const raw = JSON.parse(fs.readFileSync(dayFile(day), 'utf8'))
     if (raw && raw.date === day && Array.isArray(raw.paths)) {
       for (const row of raw.paths) {
         if (!row || !row.code) continue
-        paths.set(String(row.code), {
-          code: String(row.code),
-          name: String(row.name || ''),
-          firstPct: Number(row.firstPct) || 0,
-          minPct: Number(row.minPct) || 0,
-          maxPct: Number(row.maxPct) || 0,
-          lastPct: Number(row.lastPct) || 0,
-          firstAmount: row.firstAmount == null ? null : Number(row.firstAmount),
-          lastAmount: row.lastAmount == null ? null : Number(row.lastAmount),
-          maxAmount: row.maxAmount == null ? null : Number(row.maxAmount),
-          samples: Number(row.samples) || 0,
-          firstAt: String(row.firstAt || ''),
-          minAt: String(row.minAt || ''),
-          maxAt: String(row.maxAt || ''),
-          lastAt: String(row.lastAt || '')
-        })
+        into.set(String(row.code), normalizeRow(row))
       }
     }
   } catch (err) {
     /* 首次运行没有文件；损坏也不阻断竞价 */
   }
+}
+
+function loadDay(day) {
+  if (!day || currentDay === day) return
+  currentDay = day
+  paths = new Map()
+  dirty = false
+  parseDayInto(day, paths)
+}
+
+/* 只读某一天的路径，不切换 / 不覆盖内存里的当日留痕：
+   盘前（回放上一交易日）或盘后读盘时，不能把正在记录的当日内存路径清掉 */
+function readDayPaths(day) {
+  const d = String(day || '')
+  if (!/^\d{8}$/.test(d)) return new Map()
+  if (currentDay === d) return paths
+  const out = new Map()
+  parseDayInto(d, out)
+  return out
+}
+
+/* 立刻把内存里尚未落盘的路径刷到磁盘（9:25 写定稿快照时调用，避免节流窗口内丢最后几秒样本） */
+function flushAuctionPath() {
+  if (!dirty || !currentDay) return false
+  persist(true)
+  return true
 }
 
 function persist(force = false) {
@@ -203,8 +231,54 @@ function pathSnapshot(date) {
   }
 }
 
+/* 竞价弱转强榜（观察层）：当日路径里满足「最低 ≤ -1%、最新 ≥ +2%、拉升 ≥ 3 点」的个股。
+ * 按拉升点数从高到低（同拉升比最新涨幅，再比竞价额）；pathCount = 当日有路径记录的个股总数，
+ * 用来区分「记录了但没有达标」和「根本没记录」——后者不补算、不硬凑。只读，不动内存里的当日路径。 */
+function weakToStrongBoard(date, limit = 20) {
+  const day = String(date || '')
+  const map = readDayPaths(day)
+  const rows = []
+  for (const p of map.values()) {
+    const s = summarize(p)
+    if (!s || !s.weakToStrong) continue
+    rows.push({
+      code: p.code,
+      name: p.name,
+      firstPct: s.firstPct,
+      minPct: s.minPct,
+      maxPct: s.maxPct,
+      lastPct: s.lastPct,
+      pull: s.pull,
+      minAt: s.minAt,
+      maxAt: s.maxAt,
+      lastAt: s.lastAt,
+      firstAt: s.firstAt,
+      lastAmount: s.lastAmount,
+      maxAmount: s.maxAmount,
+      samples: s.samples,
+      spanMin: s.spanMin,
+      fromOpen: s.fromOpen
+    })
+  }
+  rows.sort(
+    (a, b) =>
+      b.pull - a.pull ||
+      b.lastPct - a.lastPct ||
+      (Number(b.lastAmount) || 0) - (Number(a.lastAmount) || 0)
+  )
+  const cap = Number(limit) > 0 ? Math.floor(Number(limit)) : rows.length
+  return {
+    date: day,
+    pathCount: map.size,
+    count: rows.length,
+    rows: rows.slice(0, cap)
+  }
+}
+
 module.exports = {
   recordAuctionPath,
   getAuctionPath,
-  pathSnapshot
+  pathSnapshot,
+  weakToStrongBoard,
+  flushAuctionPath
 }

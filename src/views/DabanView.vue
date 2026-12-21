@@ -13,6 +13,7 @@ const emit = defineEmits(['close'])
 const TAB_KEYS = ['auction', 'soon', 'vane', 'limitUp']
 const TAB_FALLBACK = { auction: '竞价', soon: '即将涨停', vane: '风向标', limitUp: '涨停' }
 const STATE_TEXT = { live: '实时', snapshot: '快照', result: '结果', idle: '未生成' }
+const WEAK_COLS = ['股票名称', '拉升 ▼', '竞价涨幅', '板块']
 const LIMIT_SORTS = [
   { key: 'seal', label: '封单额' },
   { key: 'lbc', label: '连板' },
@@ -372,6 +373,71 @@ const emptyInfo = computed(() => {
   return { title: '涨停池暂时为空', sub: '东财涨停池尚未返回数据，稍后自动重试。' }
 })
 
+/* ---------- 竞价弱转强（观察层，挂在竞价栏下方；由后端 auction-path 的 9:15–9:30 路径留痕生成） ---------- */
+const weak = computed(() => {
+  if (activeKey.value !== 'auction') return null
+  const t = cur.value
+  return (t && t.weak) || null
+})
+
+const weakSortHint = computed(() => {
+  const w = weak.value
+  if (!w) return ''
+  return w.state === 'live'
+    ? '按拉升点数从高到低 · 同拉升比最新涨幅 · 约 1 秒刷新'
+    : '按拉升点数从高到低 · 同拉升比最新涨幅'
+})
+
+const weakEmpty = computed(() => {
+  const w = weak.value
+  if (!w) return { title: '', sub: '' }
+  if (Number(w.pathCount) > 0) {
+    return {
+      title: '当日没有水下弱转强',
+      sub: `当日竞价路径记录了 ${w.pathCount} 只，没有满足「最低 ≤ -1%、最新 ≥ +2%、拉升 ≥ 3 点」的个股；不降标准、不硬凑。`
+    }
+  }
+  return {
+    title: '当日没有竞价路径记录',
+    sub: '9:15–9:30 服务或页面未在线采样，路径不事后补算；下一交易日 9:15 起实时留痕。'
+  }
+})
+
+/* 弱转强行也套用同一套四列单元格模型：拉升点数（含进度条）· 最新涨幅 · 板块 */
+const weakViewRows = computed(() => {
+  const w = weak.value
+  const list = w && Array.isArray(w.rows) ? w.rows : []
+  if (!list.length) return []
+  const top = Math.max(1, ...list.map((r) => Number(r.pull) || 0))
+  return list.map((r, i) => {
+    const pull = Number(r.pull) || 0
+    const amount = r.lastAmount != null && Number(r.lastAmount) > 0 ? Number(r.lastAmount) : null
+    return {
+      key: r.code || `w${i}`,
+      rank: String(i + 1).padStart(2, '0'),
+      name: r.name || '--',
+      code: r.code || '',
+      board: r.board || '',
+      tags: tagsOf(r),
+      hot: i === 0,
+      bar: top > 0 && pull > 0 ? Math.max(4, Math.round((pull / top) * 100)) : 0,
+      m1: {
+        text: `+${pull.toFixed(2)} 点`,
+        sub: `从 ${fmtPct(r.minPct)} 拉起`,
+        tone: pull >= 5 ? 'is-up' : 'is-gold'
+      },
+      m2: { text: fmtPct(r.lastPct), sub: turnoverSub(r.turnover), tone: pctTone(r.lastPct) },
+      m3: { text: r.sector || '--', tone: '', kind: 'sector' },
+      meta: [
+        { t: `${r.minAt || '--:--'} 最低 → ${r.lastAt || '--:--'} 最新` },
+        { t: r.fromOpen ? '9:15 起记录' : `${r.firstAt || '--:--'} 起记录` },
+        { t: `样本 ${Number(r.samples) || 0} 次` },
+        ...(amount != null ? [{ t: `竞价额 ${fmtMoney(amount, { sign: false })}` }] : [])
+      ]
+    }
+  })
+})
+
 const staleSec = computed(() =>
   recvAt.value ? Math.max(0, Math.floor((nowMs.value - recvAt.value) / 1000)) : 0
 )
@@ -584,7 +650,7 @@ onBeforeUnmount(() => {
           <span class="db-tool-count mono">共 {{ cur.count }} 只</span>
         </div>
 
-        <div v-if="viewRows.length" class="db-table">
+        <div v-if="viewRows.length" class="db-table db-table--main">
           <div class="db-thead">
             <span v-for="(h, i) in headCols" :key="i" :class="{ 'is-right': i > 0 }">{{ h }}</span>
           </div>
@@ -627,6 +693,63 @@ onBeforeUnmount(() => {
           <b>口径：</b>{{ cur.foot }}<br />
           <b>边界：</b>打板页是盘口观察层 —— 封单厚不等于买得到（一字买不到、炸板会亏），只做方向与环境解读，不改变严格三关，不构成买入信号。
         </p>
+
+        <section v-if="weak" class="db-weak">
+          <header class="db-weak-head">
+            <b class="db-weak-title">竞价弱转强</b>
+            <span class="chip chip--violet">观察层</span>
+            <span class="chip" :class="stateChip(weak.state)">
+              <i v-if="weak.state === 'live'" class="dot dot--live"></i>
+              {{ STATE_TEXT[weak.state] || '数据' }}
+            </span>
+            <span class="db-weak-count mono">共 {{ weak.count }} 只</span>
+          </header>
+          <p class="db-weak-meta">
+            <span>{{ weak.phaseLabel }}</span>
+            <span class="db-weak-sep">·</span>
+            <span class="mono">{{ weak.dateLabel }} 路径记录 {{ weak.pathCount }} 只</span>
+          </p>
+          <p class="db-weak-hint">{{ weakSortHint }}</p>
+
+          <div v-if="weakViewRows.length" class="db-table db-table--weak">
+            <div class="db-thead">
+              <span v-for="(h, i) in WEAK_COLS" :key="i" :class="{ 'is-right': i > 0 }">{{ h }}</span>
+            </div>
+            <div v-for="r in weakViewRows" :key="'w-' + r.key" class="db-row" :class="{ 'is-lead': r.hot }">
+              <div class="db-grid">
+                <div class="db-name">
+                  <span class="db-rank mono">{{ r.rank }}</span>
+                  <b>{{ r.name }}</b>
+                  <span v-for="(tg, i) in r.tags" :key="i" class="db-tag" :class="tg.tone">{{ tg.text }}</span>
+                </div>
+                <div class="db-cell db-c1">
+                  <b class="mono" :class="r.m1.tone">{{ r.m1.text }}</b>
+                  <small v-if="r.m1.sub">{{ r.m1.sub }}</small>
+                  <span v-if="r.bar" class="db-mbar"><i :style="{ width: r.bar + '%' }"></i></span>
+                </div>
+                <div class="db-cell db-c2">
+                  <b class="mono" :class="r.m2.tone">{{ r.m2.text }}</b>
+                  <small v-if="r.m2.sub">{{ r.m2.sub }}</small>
+                </div>
+                <div class="db-cell db-c3">
+                  <span class="db-sector">{{ r.m3.text }}</span>
+                </div>
+              </div>
+              <div class="db-meta">
+                <span v-if="r.board" class="db-board">{{ r.board }}</span>
+                <span class="db-code mono">{{ r.code }}</span>
+                <span v-for="(m, i) in r.meta" :key="i" :class="m.tone || ''">{{ m.t }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div v-else class="db-weak-empty">
+            <b>{{ weakEmpty.title }}</b>
+            <p>{{ weakEmpty.sub }}</p>
+          </div>
+
+          <p class="db-weak-foot"><b>口径：</b>{{ weak.foot }}</p>
+        </section>
       </template>
 
       <div v-else-if="loading" class="db-idle">
@@ -1303,6 +1426,113 @@ onBeforeUnmount(() => {
 }
 
 .db-foot b {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+/* ---------- 竞价弱转强（观察层块，挂在竞价封单榜下方） ---------- */
+.db-weak {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding-top: 11px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.08);
+}
+
+.db-weak-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  padding: 0 2px;
+}
+
+.db-weak-title {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  line-height: 1.3;
+  color: var(--text);
+}
+
+.db-weak-head .chip {
+  flex: 0 0 auto;
+  height: 20px;
+  padding: 0 6px;
+  font-size: 10.5px;
+}
+
+.db-weak-count {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.db-weak-meta {
+  margin: 0;
+  padding: 0 2px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 5px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--dim);
+}
+
+.db-weak-sep {
+  color: rgba(255, 255, 255, 0.18);
+}
+
+.db-weak-hint {
+  margin: 0 2px 1px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--dim);
+}
+
+.db-table--weak {
+  border-color: rgba(170, 147, 255, 0.16);
+}
+
+.db-table--weak .db-thead {
+  background: linear-gradient(90deg, rgba(170, 147, 255, 0.09), rgba(255, 255, 255, 0.02) 70%);
+}
+
+.db-weak-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 12px 11px;
+  border-radius: 14px;
+  border: 1px dashed var(--line-strong);
+  background: rgba(255, 255, 255, 0.018);
+}
+
+.db-weak-empty b {
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-soft);
+}
+
+.db-weak-empty p {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.65;
+  color: var(--muted);
+}
+
+.db-weak-foot {
+  margin: 1px 3px 0;
+  font-size: 10.5px;
+  line-height: 1.7;
+  color: var(--dim);
+}
+
+.db-weak-foot b {
   color: var(--muted);
   font-weight: 600;
 }
