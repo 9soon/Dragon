@@ -73,6 +73,11 @@ export function getAuctionBrief() {
   return request('/api/auction-brief', { timeout: 12000 })
 }
 
+/* 竞价页「板块雷达」：板块抢筹榜（题材 / 行业，自算强度）+ 题材库；传 t=HH:mm 回放当日已记录采样 */
+export function getSectorRadar({ t } = {}) {
+  return request(`/api/sector-radar${t ? `?t=${encodeURIComponent(t)}` : ''}`, { timeout: 18000 })
+}
+
 /* 打板页四栏（竞价 / 即将涨停 / 风向标 / 涨停）；entry=1 只取首页入口摘要 */
 export function getDaban({ entry = false } = {}) {
   return request(`/api/daban${entry ? '?entry=1' : ''}`, { timeout: 20000 })

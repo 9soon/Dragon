@@ -4,6 +4,7 @@ import ScoreRing from '../components/ScoreRing.vue'
 import AlertRecommendations from '../components/AlertRecommendations.vue'
 import PremarketCards from '../components/PremarketCards.vue'
 import AuctionAnomaly from '../components/AuctionAnomaly.vue'
+import SectorRadar from '../components/SectorRadar.vue'
 import MiniTrend from '../components/MiniTrend.vue'
 import { getAuction, getDragonProfile, getOvernight } from '../lib/api'
 import { catalystType, isCatalystValid, useCatalysts } from '../lib/catalysts'
@@ -840,6 +841,8 @@ onBeforeUnmount(() => {
         <AuctionAnomaly v-if="auctionAnalysis" :analysis="auctionAnalysis" />
 
         <PremarketCards v-if="premarket" :premarket="premarket" />
+
+        <SectorRadar :dashboard="dashboard" />
 
         <section v-if="sectorStrong.length" class="strong-sector-band">
           <header class="ssb-head">

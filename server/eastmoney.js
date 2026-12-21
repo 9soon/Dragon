@@ -254,6 +254,192 @@ async function getBoardQuotes(boardSecids) {
   return result.items || []
 }
 
+/* ===== 板块抢筹榜 / 题材库数据源 =====
+   - getBoardUniverse：行业 / 概念板块全量列表（东财 clist，含涨幅、主力净额、成交额、涨跌家数、领涨股）
+   - getStockIndustryNames：个股 f100 二级行业名集合（全市场 128 个），用来把 496 个行业板块里
+     「计算机 / 软件开发 / 横向通用软件」这类多级重复的板块筛掉，只保留不重叠的二级行业
+   - getBoardMemberCodes：概念板块成分股代码（题材库统计涨停家数用） */
+
+const RADAR_BOARD_FIELDS = 'f2,f3,f6,f8,f12,f14,f20,f62,f104,f105,f128,f136,f140,f184,f124'
+
+async function fetchRadarBoardPage(kind, page, pageSize) {
+  const fsQuery = kind === 'concept' ? 'm:90+t:3+f:!50' : 'm:90+t:2+f:!50'
+  const url =
+    `https://push2.eastmoney.com/api/qt/clist/get?pn=${page}&pz=${pageSize}&po=1&np=1` +
+    `&ut=${UT_QUOTE}&fltt=2&invt=2&fid=f3&fs=${fsQuery}&fields=${RADAR_BOARD_FIELDS}&_=${Date.now()}`
+  const json = await emFetch(url, { timeout: 10000 })
+  const data = json && json.data
+  return {
+    total: num(data && data.total, 0),
+    items: (data && Array.isArray(data.diff) ? data.diff : []) || []
+  }
+}
+
+function normalizeRadarBoard(d) {
+  const stamp = num(d.f124, null)
+  return {
+    code: String(d.f12 || ''),
+    name: String(d.f14 || ''),
+    pct: num(d.f3, null),
+    amount: num(d.f6, null),
+    turnover: num(d.f8, null),
+    totalCap: num(d.f20, null),
+    flow: num(d.f62, null),
+    mainPct: num(d.f184, null),
+    up: num(d.f104, null),
+    down: num(d.f105, null),
+    leadName: String(d.f128 || ''),
+    leadPct: num(d.f136, null),
+    leadCode: String(d.f140 || ''),
+    ts: stamp && stamp > 1e9 ? stamp * 1000 : null
+  }
+}
+
+async function getBoardUniverse(kind = 'industry') {
+  const isConcept = kind === 'concept'
+  const key = isConcept ? 'concept' : 'industry'
+  return cached(`radar:universe:${key}`, 4000, async () => {
+    const first = await fetchRadarBoardPage(key, 1, 500)
+    let raw = first.items.slice()
+    if (first.total > raw.length) {
+      const pages = Math.min(4, Math.ceil(first.total / 500))
+      for (let p = 2; p <= pages; p++) {
+        const next = await fetchRadarBoardPage(key, p, 500)
+        raw = raw.concat(next.items)
+      }
+    }
+    const seen = new Set()
+    const items = []
+    raw.forEach((d) => {
+      const b = normalizeRadarBoard(d)
+      if (!/^BK\d{4}$/.test(b.code) || !b.name || seen.has(b.code)) return
+      seen.add(b.code)
+      items.push(b)
+    })
+    return { items, at: Date.now() }
+  })
+}
+
+const RADAR_INDUSTRY_FILE = path.join(__dirname, '..', '.cache', 'radar-industry-names.json')
+let radarIndustryCache = null
+
+/* 全市场个股 f100 行业名（二级行业，不重叠）；落盘 7 天，冷启动不必等 5000 行列表 */
+async function getStockIndustryNames() {
+  if (radarIndustryCache && Date.now() - radarIndustryCache.at < 1000 * 60 * 30) {
+    return radarIndustryCache.names
+  }
+  try {
+    const disk = JSON.parse(fs.readFileSync(RADAR_INDUSTRY_FILE, 'utf8'))
+    if (disk && Array.isArray(disk.names) && disk.names.length >= 80 && Date.now() - num(disk.at, 0) < 1000 * 60 * 60 * 24 * 7) {
+      radarIndustryCache = { names: disk.names, at: Date.now() }
+      return disk.names
+    }
+  } catch (err) {
+    /* 首次冷启动没有磁盘缓存，走线上 */
+  }
+  return cached('radar:stock-industries', 1000 * 60 * 60 * 6, async () => {
+    const url =
+      `https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=6000&po=1&np=1` +
+      `&ut=${UT_QUOTE}&fltt=2&invt=2&fid=f3&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23` +
+      `&fields=f12,f100&_=${Date.now()}`
+    const json = await emFetch(url, { timeout: 12000 })
+    const data = json && json.data
+    const diff = data && Array.isArray(data.diff) ? data.diff : []
+    const set = new Set()
+    diff.forEach((d) => {
+      const name = d && d.f100 != null ? String(d.f100).trim() : ''
+      if (name && name !== '-') set.add(name)
+    })
+    const names = Array.from(set)
+    if (names.length < 60) throw new Error('行业名单抓取不完整')
+    radarIndustryCache = { names, at: Date.now() }
+    try {
+      fs.mkdirSync(path.dirname(RADAR_INDUSTRY_FILE), { recursive: true })
+      fs.writeFileSync(RADAR_INDUSTRY_FILE, JSON.stringify({ at: Date.now(), count: names.length, names }))
+    } catch (err) {
+      /* 落盘失败不影响内存使用 */
+    }
+    return names
+  })
+}
+
+const RADAR_MEMBER_FILE = path.join(__dirname, '..', '.cache', 'radar-concept-members.json')
+let radarMembersDisk = null
+let radarMembersDiskLoaded = false
+let radarMembersDirty = false
+let radarMembersSavedAt = 0
+
+function loadRadarMembersDisk() {
+  if (radarMembersDiskLoaded) return radarMembersDisk
+  radarMembersDiskLoaded = true
+  try {
+    const raw = JSON.parse(fs.readFileSync(RADAR_MEMBER_FILE, 'utf8'))
+    if (raw && raw.members && typeof raw.members === 'object') radarMembersDisk = raw
+  } catch (err) {
+    radarMembersDisk = null
+  }
+  return radarMembersDisk
+}
+
+function saveRadarMembersDisk(force = false) {
+  if (!radarMembersDisk || !radarMembersDirty) return
+  const now = Date.now()
+  if (!force && now - radarMembersSavedAt < 15000) return
+  radarMembersSavedAt = now
+  radarMembersDirty = false
+  try {
+    fs.mkdirSync(path.dirname(RADAR_MEMBER_FILE), { recursive: true })
+    fs.writeFileSync(RADAR_MEMBER_FILE, JSON.stringify(radarMembersDisk))
+  } catch (err) {
+    /* ignore */
+  }
+}
+
+/* 同步读取已有成分缓存（不发请求）：题材库实时统计用，缺失的由后台缓存器补全 */
+function peekBoardMemberCodes(boardCode) {
+  const code = String(boardCode || '').toUpperCase()
+  if (!/^BK\d{4}$/.test(code)) return null
+  const disk = loadRadarMembersDisk()
+  const hit = disk && disk.members && disk.members[code]
+  if (hit && Array.isArray(hit.codes) && hit.codes.length && Date.now() - num(hit.at, 0) < 1000 * 60 * 60 * 20) {
+    return hit.codes
+  }
+  return null
+}
+
+async function getBoardMemberCodes(boardCode) {
+  const code = String(boardCode || '').toUpperCase()
+  if (!/^BK\d{4}$/.test(code)) return []
+  const today = dateStamp(beijingNow())
+  const disk = loadRadarMembersDisk()
+  const hit = disk && disk.members && disk.members[code]
+  /* 成分变动很慢：同一交易日内复用，跨日也只要 24 小时内就继续用，避免盘中反复扫 100+ 概念 */
+  if (hit && Array.isArray(hit.codes) && hit.codes.length && Date.now() - num(hit.at, 0) < 1000 * 60 * 60 * 20) {
+    return hit.codes
+  }
+  const url =
+    `https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=1000&po=1&np=1` +
+    `&ut=${UT_QUOTE}&fltt=2&invt=2&fid=f3&fs=b:${code}+f:!50&fields=f12,f14&_=${Date.now()}`
+  const json = await emFetch(url, { timeout: 10000 })
+  const data = json && json.data
+  const diff = data && Array.isArray(data.diff) ? data.diff : []
+  const codes = []
+  const seen = new Set()
+  diff.forEach((d) => {
+    const c = String((d && d.f12) || '')
+    if (!/^\d{6}$/.test(c) || seen.has(c)) return
+    seen.add(c)
+    codes.push(c)
+  })
+  if (!codes.length) return []
+  if (!radarMembersDisk) radarMembersDisk = { members: {} }
+  radarMembersDisk.members = radarMembersDisk.members || {}
+  radarMembersDisk.members[code] = { at: Date.now(), date: today, codes }
+  radarMembersDirty = true
+  saveRadarMembersDisk()
+  return codes
+}
+
 /**
  * 全市场实时涨幅榜（沪深 A 股，剔除 ST / 退市整理）。
  * 竞价阶段 f3 是集合竞价参考涨幅；盘中是实时涨幅。
@@ -1471,5 +1657,10 @@ module.exports = {
   boardFlowSnapshot,
   normalizePoolItem,
   quotePhaseOf,
+  getMarketBreadth,
+  getBoardUniverse,
+  getStockIndustryNames,
+  getBoardMemberCodes,
+  peekBoardMemberCodes,
   UT_QUOTE
 }

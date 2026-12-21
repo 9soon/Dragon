@@ -67,6 +67,7 @@ const { recordRecommendations, getRecAudit } = require('./rec-ledger')
 const { ensureReversalWatch } = require('./reversal-watch')
 const { buildMainline } = require('./mainline')
 const { buildDaban, recordDabanTick } = require('./daban')
+const { buildSectorRadar, readRadarReplay, flushRadar } = require('./sector-radar')
 
 const PORT = Number(process.env.PORT || 8787)
 const DIST = path.join(__dirname, '..', 'dist')
@@ -807,6 +808,38 @@ async function getSharedDaban() {
   }
 }
 
+/* 竞价页「板块雷达」（板块抢筹榜 + 题材库）：竞价与盘中变化快，共享缓存 0.9–1.5 秒；
+   盘前 / 午间 / 收盘后板块数据基本不动，缓存拉长到 15–30 秒；交易阶段切换立即失效重建 */
+const RADAR_TTL = { auction: 900, waiting: 900, morning: 1500, afternoon: 1500, lunch: 15000, preopen: 15000, closed: 30000 }
+let radarCacheData = null
+let radarCacheAt = 0
+let radarCacheKey = ''
+let radarCachePromise = null
+
+async function getSharedSectorRadar() {
+  const now = Date.now()
+  const market = marketStatus()
+  const key = market.key
+  const ttl = RADAR_TTL[key] != null ? RADAR_TTL[key] : 1500
+  if (radarCacheData && radarCacheKey === key && now - radarCacheAt < ttl) return radarCacheData
+  if (radarCachePromise) return radarCachePromise
+  radarCachePromise = (async () => {
+    loadDiskCache()
+    let dashboard = lastGood
+    if (!dashboard) dashboard = await getDashboard().catch(() => null)
+    const data = await buildSectorRadar({ dashboard })
+    radarCacheData = data
+    radarCacheAt = Date.now()
+    radarCacheKey = key
+    return data
+  })()
+  try {
+    return await radarCachePromise
+  } finally {
+    radarCachePromise = null
+  }
+}
+
 /* 9:30 后竞价视角切到盘中：板块溢出只回放当日 9:25 定稿快照，不新增、不弹窗 */
 let spillSnapshotCache = { date: '', payload: null }
 function readSpillFinalSnapshot(tradeDate) {
@@ -1180,6 +1213,21 @@ const server = http.createServer(async (req, res) => {
       return
     }
 
+    /* 竞价页「板块雷达」：板块抢筹榜（题材 / 行业，自算强度）+ 题材库；?t=HH:mm 回放当日已记录的分钟采样 */
+    if (pathname === '/api/sector-radar') {
+      const replayT = url.searchParams.get('t')
+      try {
+        if (replayT) {
+          sendJson(res, 200, readRadarReplay(replayT))
+        } else {
+          sendJson(res, 200, await getSharedSectorRadar())
+        }
+      } catch (err) {
+        sendJson(res, 200, { ok: false, error: `板块雷达：${(err && err.message) || '未知错误'}` })
+      }
+      return
+    }
+
     if (pathname === '/api/alerts') {
       const auction = await getSharedAuction()
       sendJson(res, 200, buildAuctionAlerts(auction))
@@ -1405,6 +1453,28 @@ server.listen(PORT, '0.0.0.0', () => {
     }
   }, 3000)
 
+  /* 板块雷达每分钟采样：09:30–11:30 / 13:00–15:05 每 20 秒推进一次共享构建（每满一分钟落一条样本），
+     页面没开也会记录；回放只认这些记录，缺失的时间点不事后补算 */
+  let radarTickBusy = false
+  setInterval(async () => {
+    if (radarTickBusy) return
+    const bj = beijingNow()
+    if (isWeekend(bj)) return
+    const market = marketStatus(bj)
+    if (!['morning', 'afternoon', 'closed'].includes(market.key)) return
+    const mins = bj.getHours() * 60 + bj.getMinutes()
+    const inWin = (mins >= 570 && mins <= 690) || (mins >= 780 && mins <= 905)
+    if (!inWin) return
+    radarTickBusy = true
+    try {
+      await getSharedSectorRadar()
+    } catch (err) {
+      console.error('[sector-radar]', err && err.message)
+    } finally {
+      radarTickBusy = false
+    }
+  }, 20000)
+
   /* 收盘后自动重建一次看板：即使没人打开页面，也用最终收盘价把推荐台账定稿 */
   let lastCloseFinalizeKey = ''
   setInterval(async () => {
@@ -1426,8 +1496,18 @@ server.listen(PORT, '0.0.0.0', () => {
 })
 
 process.on('SIGINT', () => {
+  try {
+    flushRadar()
+  } catch (err) {
+    /* ignore */
+  }
   server.close(() => process.exit(0))
 })
 process.on('SIGTERM', () => {
+  try {
+    flushRadar()
+  } catch (err) {
+    /* ignore */
+  }
   server.close(() => process.exit(0))
 })
