@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getDaban } from '../lib/api'
 import { fmtMoney, fmtPct, pctTone } from '../lib/format'
+import { msToNextPhaseBoundary } from '../lib/market-clock'
 
 const props = defineProps({
   marketKey: { type: String, default: 'closed' }
@@ -20,6 +21,7 @@ const error = ref('')
 let timer = null
 let seq = 0
 let busy = false
+let lastCost = 0
 
 const d = computed(() => data.value || null)
 const entry = computed(() => (d.value && d.value.entry) || null)
@@ -32,9 +34,16 @@ function stateChip(state) {
   return 'chip--dim'
 }
 
+/* 时段以接口回包为准（比 dashboard 的 10–60 秒刷新更快发现竞价开始），没回包时退回 props */
+function currentKey() {
+  const x = d.value
+  return (x && x.market && x.market.key) || props.marketKey
+}
+
+/* 目标刷新间隔：竞价 / 9:25 定稿同步期约 1 秒一次（调度时扣掉上次请求耗时）；其余时段按原节奏 */
 function delayMs() {
-  const key = props.marketKey
-  if (key === 'auction' || key === 'waiting') return 4000
+  const key = currentKey()
+  if (key === 'auction' || key === 'waiting') return 1000
   if (key === 'morning' || key === 'afternoon') return 5000
   if (key === 'lunch') return 12000
   return 30000
@@ -128,6 +137,7 @@ async function load(silent = false) {
   const my = ++seq
   busy = true
   if (!silent) loading.value = true
+  const t0 = Date.now()
   try {
     const res = await getDaban({ entry: true })
     if (my !== seq) return
@@ -140,6 +150,7 @@ async function load(silent = false) {
     if (my === seq) {
       loading.value = false
       busy = false
+      lastCost = Date.now() - t0
     }
   }
 }
@@ -154,10 +165,15 @@ function stopTimer() {
 function schedule() {
   stopTimer()
   if (typeof document !== 'undefined' && document.hidden) return
+  /* 扣掉上次请求耗时；盘前 / 午间慢节奏时把等待截到下一个时段边界（9:15 / 9:25 / 9:30…），
+     9:15 一到就准点补一次并切到约 1 秒刷新，不靠 dashboard 的 60 秒刷新来发现竞价开始 */
+  const target = Math.max(150, delayMs() - lastCost)
+  const boundary = msToNextPhaseBoundary()
+  const wait = Math.max(150, Math.min(target, boundary + 40))
   timer = setTimeout(async () => {
     await load(true)
     schedule()
-  }, delayMs())
+  }, wait)
 }
 
 function onVisibility() {

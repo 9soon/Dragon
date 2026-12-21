@@ -446,7 +446,9 @@ function quotePhaseOf(quoteDate, hms, today) {
   return 'closed'
 }
 
-async function tencentQuotes(secids) {
+/* opts.maxAge：最多容忍多少毫秒的旧行情（默认 800ms）。
+   打板竞价栏用更短的 500ms，配合更短的共享缓存把竞价刷新压到约 1 秒一次。 */
+async function tencentQuotes(secids, opts = {}) {
   const pairs = []
   for (const secid of secids || []) {
     const sym = tencentSymbol(secid)
@@ -454,8 +456,9 @@ async function tencentQuotes(secids) {
   }
   if (!pairs.length) return []
   const key = pairs.map((p) => p.sym).sort().join(',')
+  const maxAge = Number(opts && opts.maxAge) > 0 ? Number(opts.maxAge) : 800
   const hit = tqCache.get(key)
-  if (hit && Date.now() - hit.at < 800) return hit.items
+  if (hit && Date.now() - hit.at < maxAge) return hit.items
   if (tqInflight.has(key)) return tqInflight.get(key)
   const task = (async () => {
     try {

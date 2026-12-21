@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { getDaban } from '../lib/api'
 import { fmtMoney, fmtPct, fmtPrice, pctTone } from '../lib/format'
+import { msToNextPhaseBoundary } from '../lib/market-clock'
 
 const props = defineProps({
   initialTab: { type: String, default: '' }
@@ -43,6 +44,7 @@ let pollTimer = null
 let clockTimer = null
 let seq = 0
 let busy = false
+let lastCost = 0
 
 const market = computed(() => (data.value && data.value.market) || null)
 const live = computed(() => !!(market.value && market.value.live))
@@ -172,7 +174,12 @@ const headCols = computed(() => {
 
 const sortHint = computed(() => {
   const k = activeKey.value
-  if (k === 'auction') return '按竞价封单从高到低 · 只认买一贴在涨停价'
+  if (k === 'auction') {
+    const liveNow = !!(cur.value && cur.value.state === 'live')
+    return liveNow
+      ? '按竞价封单从高到低 · 只认买一贴在涨停价 · 约 1 秒刷新'
+      : '按竞价封单从高到低 · 只认买一贴在涨停价'
+  }
   if (k === 'soon') {
     return cur.value && cur.value.state === 'result'
       ? '按首封时间从早到晚 · 炸板次数越多越弱'
@@ -368,14 +375,22 @@ const emptyInfo = computed(() => {
 const staleSec = computed(() =>
   recvAt.value ? Math.max(0, Math.floor((nowMs.value - recvAt.value) / 1000)) : 0
 )
+/* 竞价 / 9:25 定稿同步期约 1 秒刷新一次，超过 8 秒没拿到新数据就提示；其余实时时段沿用 12 秒 */
+const staleLimit = computed(() => {
+  const key = (data.value && data.value.market && data.value.market.key) || ''
+  if (key === 'auction' || key === 'waiting') return 8
+  return live.value ? 12 : 90
+})
 const stale = computed(() => {
   if (!data.value || !recvAt.value) return false
-  return staleSec.value > (live.value ? 12 : 90)
+  return staleSec.value > staleLimit.value
 })
 
+/* 目标刷新间隔：竞价 / 9:25 定稿同步期盘口变化最快，约 1 秒一次（调度时扣掉上次请求耗时）；
+   其余时段按原节奏 */
 function delayMs() {
   const key = (data.value && data.value.market && data.value.market.key) || ''
-  if (key === 'auction' || key === 'waiting') return 3000
+  if (key === 'auction' || key === 'waiting') return 1000
   if (key === 'morning' || key === 'afternoon') return 4000
   if (key === 'lunch') return 10000
   return 20000
@@ -386,6 +401,7 @@ async function load(silent = false) {
   const my = ++seq
   busy = true
   if (!silent) loading.value = true
+  const t0 = Date.now()
   try {
     const res = await getDaban()
     if (my !== seq) return
@@ -402,6 +418,7 @@ async function load(silent = false) {
     if (my === seq) {
       loading.value = false
       busy = false
+      lastCost = Date.now() - t0
     }
   }
 }
@@ -416,10 +433,15 @@ function stopTimer() {
 function schedule() {
   stopTimer()
   if (typeof document !== 'undefined' && document.hidden) return
+  /* 扣掉上一次请求耗时：1 秒目标间隔下，请求花 300ms 就只再等 700ms，节奏不漂移；
+     盘前 / 午间慢节奏时把等待截到下一个时段边界（9:15 / 9:25 / 9:30…），竞价一开始就准点提速 */
+  const target = Math.max(150, delayMs() - lastCost)
+  const boundary = msToNextPhaseBoundary()
+  const wait = Math.max(150, Math.min(target, boundary + 40))
   pollTimer = setTimeout(async () => {
     await load(true)
     schedule()
-  }, delayMs())
+  }, wait)
 }
 
 async function manual() {

@@ -767,18 +767,34 @@ async function getSharedAuction() {
   }
 }
 
-/* 打板页 / 首页入口共用同一份短缓存，避免入口轮询和打板页轮询重复抓行情 */
+/* 打板页 / 首页入口共用同一份短缓存，避免入口轮询和打板页轮询重复抓行情。
+   竞价与 9:25 定稿同步期（auction / waiting）盘口变化最快：共享缓存压到 500ms，配合前端约 1 秒轮询；
+   其余时段保持 1.5 秒 */
 const DABAN_SHARED_TTL = 1500
+const DABAN_AUCTION_TTL = 500
 let dabanCacheData = null
 let dabanCacheAt = 0
 let dabanCachePromise = null
 
+function dabanSharedTtl() {
+  const key = marketStatus().key
+  return key === 'auction' || key === 'waiting' ? DABAN_AUCTION_TTL : DABAN_SHARED_TTL
+}
+
 async function getSharedDaban() {
   const now = Date.now()
-  if (dabanCacheData && now - dabanCacheAt < DABAN_SHARED_TTL) return dabanCacheData
+  if (dabanCacheData && now - dabanCacheAt < dabanSharedTtl()) return dabanCacheData
   if (dabanCachePromise) return dabanCachePromise
   dabanCachePromise = (async () => {
-    const dashboard = await getDashboard().catch(() => null)
+    /* 看板只提供板块 / 候选等元信息，不阻塞竞价刷新：手里已有最近一份看板就直接用，
+       同时在后台触发看板重建；只有冷启动（磁盘缓存也没有）才等待看板 */
+    loadDiskCache()
+    let dashboard = lastGood
+    if (!dashboard) {
+      dashboard = await getDashboard().catch(() => null)
+    } else if (now - lastGoodAt >= DASHBOARD_TTL) {
+      getDashboard().catch(() => {})
+    }
     const data = await buildDaban({ dashboard })
     dabanCacheData = data
     dabanCacheAt = Date.now()
@@ -1370,8 +1386,9 @@ server.listen(PORT, '0.0.0.0', () => {
   }
   setInterval(snapshotAuctionWindow, 15000)
 
-  /* 打板「竞价封单」取样：9:15–9:30 每 10 秒记一次，9:20 后与 9:25 定稿累计“最大委买”并落 9:25 定稿快照；
-     页面没开也会记录，盘后 / 次日可回放。带重入保护，单轮失败不连累下一轮 */
+  /* 打板「竞价封单」取样：9:15–9:30 每 3 秒记一次（复用 /api/daban 同一份共享构建，不重复抓行情），
+     9:20 后与 9:25 定稿累计“最大委买”并落 9:25 定稿快照；页面没开也会记录。
+     带重入保护，单轮失败不连累下一轮 */
   let dabanTickBusy = false
   setInterval(async () => {
     if (dabanTickBusy) return
@@ -1379,14 +1396,14 @@ server.listen(PORT, '0.0.0.0', () => {
     if (!['auction', 'waiting'].includes(market.key)) return
     dabanTickBusy = true
     try {
-      const dashboard = await getDashboard().catch(() => null)
-      await recordDabanTick({ dashboard })
+      const data = await getSharedDaban().catch(() => null)
+      if (data) await recordDabanTick({ data })
     } catch (err) {
       console.error('[daban-tick]', err && err.message)
     } finally {
       dabanTickBusy = false
     }
-  }, 10000)
+  }, 3000)
 
   /* 收盘后自动重建一次看板：即使没人打开页面，也用最终收盘价把推荐台账定稿 */
   let lastCloseFinalizeKey = ''

@@ -15,6 +15,8 @@
  *
  * 换手率：涨停 / 炸板来自东财池字段；竞价 / 风向标来自腾讯行情 turnover（成交量 / 流通股本）；
  *         竞价阶段成交量是虚拟撮合量，9:25 定稿后才是竞价换手；拿不到就留空，不补算。
+ * 刷新：竞价 / 9:25 定稿同步期前端约 1 秒轮询，/api/daban 共享缓存压到 500ms，实时行情缓存最多 500ms 旧；
+ *       采样（recordDabanTick）每 3 秒一次并复用同一份构建结果，9:25 定稿快照在同步后第一时间写入。
  * 落盘：.cache/daban/YYYYMMDD.json
  *   { date, updatedAt, samples, max: { code: fund }, final: { capturedAt, hhmm, rows, vane } }
  *   max 记录 9:20–9:25 锁单期到 9:25 定稿之间采样到的最大竞价封单，供下一交易日「昨最大」使用。
@@ -49,6 +51,8 @@ const AUCTION_ROW_CAP = 40
 const VANE_CAP = 20
 const SOON_CAP = 20
 const ZB_CAP = 40
+/* 竞价 / 盘中实时行情缓存最多容忍 500ms 旧数据（腾讯默认 800ms），刷新节奏才能压到约 1 秒 */
+const LIVE_QUOTE_MAX_AGE = 500
 
 function mmdd(stamp) {
   if (!stamp || String(stamp).length !== 8) return ''
@@ -397,18 +401,22 @@ function writeSnapshot(date, data) {
 
 /* ---------------- 行情抓取 ---------------- */
 
-async function fetchQuotesChunked(secids) {
+async function fetchQuotesChunked(secids, maxAge) {
   const list = Array.from(new Set((secids || []).filter(Boolean)))
   if (!list.length) return []
   const chunks = []
   for (let i = 0; i < list.length; i += 60) chunks.push(list.slice(i, i + 60))
-  const results = await Promise.all(chunks.map((c) => tencentQuotes(c).catch(() => [])))
+  const opts = maxAge > 0 ? { maxAge } : undefined
+  const results = await Promise.all(chunks.map((c) => tencentQuotes(c, opts).catch(() => [])))
   return results.flat()
 }
 
 /* ---------------- 主构建 ---------------- */
 
 async function buildDaban({ dashboard, now = beijingNow() } = {}) {
+  /* builtAt：本次构建的真实时间戳（Date.now()）。recordDabanTick 复用共享构建结果时按它判定时段，
+     避免 9:24:59 的竞价帧被 9:25:00 的采样当成定稿写盘 */
+  const builtAt = Date.now()
   const market = marketStatus(now)
   const key = market.key
   const today = dateStamp(now)
@@ -533,7 +541,7 @@ async function buildDaban({ dashboard, now = beijingNow() } = {}) {
     for (const x of (todayPool && todayPool.items) || []) pushCode(x.code)
     for (const q of scanItems) pushCode(q.code)
     for (const m of metaByCode.values()) pushCode(m.code)
-    quotes = await fetchQuotesChunked(picked.slice(0, 360))
+    quotes = await fetchQuotesChunked(picked.slice(0, 360), LIVE_QUOTE_MAX_AGE)
   } else if (key === 'closed' && vaneBase.length) {
     quotes = await fetchQuotesChunked(vaneBase.map((p) => p.secid || secidOf(p.code, p.market)))
   }
@@ -616,7 +624,7 @@ async function buildDaban({ dashboard, now = beijingNow() } = {}) {
           ? '盘中 / 盘后只回放今日 9:25 定稿快照，不用收盘买一冒充竞价封单；定稿后封单变化看「涨停」栏。'
           : '竞价还没开始：回放上一交易日 9:25 定稿快照；今日 9:15–9:25 实时统计，9:25 定稿后存档。',
         foot:
-          '竞价封单 = 涨停价 × 买一量，只统计买一贴在涨停价的个股。昨最大 = 上一交易日 9:20–9:25 锁单期到定稿之间采样到的最大竞价封单（约 10 秒一次），没有采样记录就留空。' +
+          '竞价封单 = 涨停价 × 买一量，只统计买一贴在涨停价的个股。昨最大 = 上一交易日 9:20–9:25 锁单期到定稿之间采样到的最大竞价封单（约 3 秒一次），没有采样记录就留空。' +
           '换手 = 腾讯行情换手率；9:25 定稿快照里没存换手（早于换手字段上线）就留空，不事后补算。' +
           '公开行情拿不到开盘啦「涨停委买额」里未在涨停价成交的那部分涨停价委托，本栏不冒充那个数；快照缺失不事后补算；封单厚不等于买得到。',
         rows
@@ -818,6 +826,7 @@ async function buildDaban({ dashboard, now = beijingNow() } = {}) {
   else entryKey = 'limitUp'
   const et = tabs[entryKey]
   return {
+    builtAt,
     market: { key, label: market.label, live: !!market.live, now: market.now, weekday: market.weekday },
     tradeDate: cursor,
     tradeDateLabel: mmdd(cursor),
@@ -840,17 +849,20 @@ async function buildDaban({ dashboard, now = beijingNow() } = {}) {
 
 /* ---------------- 定时记录：9:15–9:30 由 index.js 的定时器调用 ---------------- */
 
-async function recordDabanTick({ dashboard, now = beijingNow() } = {}) {
-  const market = marketStatus(now)
+/* data：/api/daban 共享缓存里刚构建好的同一份结果（定时采样复用它，不再重复抓一遍行情）。
+   复用时用它的构建时间 builtAt 判定时段：9:24:59 构建的竞价帧即使 9:25:00 才被采样，也仍按 auction 处理。 */
+async function recordDabanTick({ dashboard, now, data } = {}) {
+  const built = data || (await buildDaban({ dashboard, now }))
+  const at = now || (built && built.builtAt ? beijingNow(built.builtAt) : beijingNow())
+  const market = marketStatus(at)
   if (market.key !== 'auction' && market.key !== 'waiting') return null
-  const today = dateStamp(now)
-  const data = await buildDaban({ dashboard, now })
-  const tabA = data && data.tabs && data.tabs.auction
+  const today = dateStamp(at)
+  const tabA = built && built.tabs && built.tabs.auction
   if (!tabA || tabA.state !== 'live') return null
   const snap = readSnapshot(today) || { date: today, final: null, max: {}, samples: 0 }
   snap.samples = (Number(snap.samples) || 0) + 1
   snap.updatedAt = new Date().toISOString()
-  const hms = now.getHours() * 10000 + now.getMinutes() * 100 + now.getSeconds()
+  const hms = at.getHours() * 10000 + at.getMinutes() * 100 + at.getSeconds()
   const bumpMax = (rows) => {
     if (!snap.max || typeof snap.max !== 'object') snap.max = {}
     for (const r of rows || []) {
@@ -867,7 +879,7 @@ async function recordDabanTick({ dashboard, now = beijingNow() } = {}) {
     if (!hasFinalRows) {
       snap.final = {
         capturedAt: new Date().toISOString(),
-        hhmm: hhmm(now),
+        hhmm: hhmm(at),
         rows: (tabA.rows || []).map((r) => ({
           code: r.code,
           secid: r.secid,
@@ -884,7 +896,7 @@ async function recordDabanTick({ dashboard, now = beijingNow() } = {}) {
           lbcBase: r.lbcBase,
           sector: r.sector
         })),
-        vane: ((data.tabs.vane && data.tabs.vane.rows) || []).map((r) => ({
+        vane: ((built.tabs.vane && built.tabs.vane.rows) || []).map((r) => ({
           code: r.code,
           name: r.name,
           lbc: r.lbc,
