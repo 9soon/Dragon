@@ -2,7 +2,7 @@
 
 const fs = require('fs')
 const path = require('path')
-const { fetchJson, requestRaw, cached, num, dateStamp, addDays, isWeekend, sleep } = require('./util')
+const { fetchJson, requestRaw, cached, num, round, dateStamp, addDays, isWeekend, sleep } = require('./util')
 
 const UT_QUOTE = 'fa5fd1943c7b386f172d6893dbfba10b'
 const UT_FLOW = 'b2884a393a59ad64002292a3e90d46a5'
@@ -910,9 +910,233 @@ async function fetchTrendRows(secid, ndays) {
   const json = await emFetch(url, { timeout: 10000 })
   const data = json && json.data
   return {
+    name: data && data.name ? String(data.name) : '',
     preClose: data ? num(data.preClose, null) : null,
     rows: data && Array.isArray(data.trends) ? data.trends : []
   }
+}
+
+/* 分时时间 → 9:30–15:00 分钟序号（0–240，午休不占格）：前端按固定 241 格画缩小图，早盘不会把线拉满 */
+function seqIndexOfTime(t) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(t || '').trim())
+  if (!m) return null
+  const mins = Number(m[1]) * 60 + Number(m[2])
+  if (mins < 9 * 60 + 30 || mins > 15 * 60) return null
+  if (mins <= 11 * 60 + 30) return mins - (9 * 60 + 30)
+  if (mins < 13 * 60) return 120
+  return Math.min(240, 120 + (mins - 13 * 60))
+}
+
+const MINI_TREND_MAX_POINTS = 96
+
+function summarizeMiniTrend(secid, meta, parsed) {
+  const code = String(secid).split('.')[1]
+  const name = meta.name || ''
+  const date = meta.date || ''
+  if (!parsed.length) {
+    return {
+      secid,
+      code,
+      name,
+      date,
+      time: '',
+      preClose: meta.preClose != null ? round(meta.preClose, 3) : null,
+      open: null,
+      high: null,
+      low: null,
+      last: null,
+      avg: null,
+      pct: null,
+      points: []
+    }
+  }
+  const first = parsed[0]
+  const last = parsed[parsed.length - 1]
+  const base = meta.preClose != null && meta.preClose > 0 ? meta.preClose : first.p
+  const step = Math.max(1, Math.ceil(parsed.length / MINI_TREND_MAX_POINTS))
+  const picked = []
+  if (step <= 1) {
+    for (const x of parsed) picked.push(x)
+  } else {
+    /* 每桶只留一个点：取偏离上一保留点最远的极值（高点或低点），尖刺不被等距抽样抹平 */
+    let prev = parsed[0].p
+    for (let i = 0; i < parsed.length; i += step) {
+      const chunk = parsed.slice(i, i + step)
+      let lo = chunk[0]
+      let hi = chunk[0]
+      for (const x of chunk) {
+        if (x.p < lo.p) lo = x
+        if (x.p > hi.p) hi = x
+      }
+      const pick = i === 0 ? chunk[0] : Math.abs(hi.p - prev) >= Math.abs(lo.p - prev) ? hi : lo
+      picked.push(pick)
+      prev = pick.p
+    }
+  }
+  if (picked[picked.length - 1] !== last) picked.push(last)
+  let avg = null
+  for (let i = parsed.length - 1; i >= 0; i--) {
+    if (parsed[i].a != null) {
+      avg = parsed[i].a
+      break
+    }
+  }
+  return {
+    secid,
+    code,
+    name,
+    date,
+    time: last.t,
+    preClose: round(base, 3),
+    open: round(meta.open != null ? meta.open : first.p, 3),
+    high: round(meta.high != null ? meta.high : last.h, 3),
+    low: round(meta.low != null ? meta.low : last.l, 3),
+    last: round(last.p, 3),
+    avg: avg == null ? null : round(avg, 3),
+    pct: base > 0 ? round((last.p / base - 1) * 100, 2) : null,
+    points: picked.map((x) => [round(x.p, 3), x.a == null ? null : round(x.a, 3), x.idx])
+  }
+}
+
+/* 腾讯分时：逐分钟 "HHMM 价格 累计量(手) 累计额(元)"；均价 = 累计额 ÷ 累计量(股)。
+   作为迷你分时主源：实时、稳定；东财 push2 主节点在此网络经常被重置 */
+async function fetchTencentMinuteTrend(secid) {
+  const sym = tencentSymbol(secid)
+  if (!sym) throw new Error('secid 非法')
+  const json = await fetchJson(`https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=${sym}`, {
+    timeout: 8000,
+    referer: 'https://gu.qq.com/'
+  })
+  const d = json && json.data && json.data[sym]
+  if (!d) throw new Error('腾讯分时无数据')
+  const qt = Array.isArray(d.qt && d.qt[sym]) ? d.qt[sym] : []
+  const lines = d.data && Array.isArray(d.data.data) ? d.data.data : []
+  const parsed = []
+  lines.forEach((line, i) => {
+    const p = String(line || '').trim().split(/\s+/)
+    const hhmm = p[0] || ''
+    if (!/^\d{4}$/.test(hhmm)) return
+    const price = num(p[1], null)
+    if (price == null || price <= 0) return
+    const shares = num(p[2], 0) * 100
+    const amount = num(p[3], 0)
+    const t = `${hhmm.slice(0, 2)}:${hhmm.slice(2, 4)}`
+    const seq = seqIndexOfTime(t)
+    parsed.push({
+      t,
+      p: price,
+      a: shares > 0 && amount > 0 ? amount / shares : null,
+      h: price,
+      l: price,
+      idx: seq == null ? Math.min(240, i) : seq
+    })
+  })
+  return {
+    meta: {
+      name: String(qt[1] || ''),
+      date: String((d.data && d.data.date) || ''),
+      preClose: num(qt[4], null),
+      open: num(qt[5], null),
+      high: num(qt[33], null),
+      low: num(qt[34], null)
+    },
+    parsed
+  }
+}
+
+/* 备用：东财 push2 主节点直连，不走 emFetch 的 push2test 兜底——
+   该备用节点分时是延迟快照（已封板仍显示旧价），宁可失败也不画错图 */
+async function fetchEmMinuteTrend(secid) {
+  const url =
+    `https://push2.eastmoney.com/api/qt/stock/trends2/get?secid=${secid}` +
+    `&ut=${UT_QUOTE}&iscr=0&ndays=1&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13` +
+    `&fields2=f51,f52,f53,f54,f55,f56,f57,f58&_=${Date.now()}`
+  const json = await fetchJson(url, { timeout: 6000 })
+  const data = json && json.data
+  const rows = data && Array.isArray(data.trends) ? data.trends : []
+  const parsed = []
+  let date = ''
+  rows.forEach((row, i) => {
+    const p = String(row).split(',')
+    const stamp = p[0] || ''
+    const t = stamp.slice(-5)
+    const close = num(p[2], null)
+    if (!t || close == null || close <= 0) return
+    if (!date && /^\d{4}-\d{2}-\d{2}/.test(stamp)) date = stamp.slice(0, 10).replace(/-/g, '')
+    const hi = num(p[3], null)
+    const lo = num(p[4], null)
+    const seq = seqIndexOfTime(t)
+    parsed.push({
+      t,
+      p: close,
+      a: num(p[7], null),
+      h: hi == null ? close : hi,
+      l: lo == null ? close : lo,
+      idx: seq == null ? Math.min(240, i) : seq
+    })
+  })
+  return {
+    meta: {
+      name: data && data.name ? String(data.name) : '',
+      date,
+      preClose: data ? num(data.preClose, null) : null,
+      open: parsed.length ? parsed[0].p : null,
+      high: null,
+      low: null
+    },
+    parsed
+  }
+}
+
+/* 推荐 / 强势卡片用的迷你分时：只保留 [价格, 均价, 分钟序号]，单只 15 秒缓存 */
+async function getMiniTrend(secid) {
+  if (!/^\d\.\d{6}$/.test(String(secid))) throw new Error('secid 非法')
+  return cached(`minitrend:${secid}`, 15000, async () => {
+    let best = null
+    let lastErr = null
+    try {
+      best = await fetchTencentMinuteTrend(secid)
+    } catch (err) {
+      lastErr = err
+    }
+    if (!best || !best.parsed.length) {
+      try {
+        const em = await fetchEmMinuteTrend(secid)
+        if (em.parsed.length || !best) best = em
+      } catch (err) {
+        lastErr = err
+      }
+    }
+    if (!best) throw lastErr || new Error('分时读取失败')
+    return summarizeMiniTrend(secid, best.meta || {}, best.parsed || [])
+  })
+}
+
+/* 批量迷你分时：去重、并发 4、单只失败只标记该只，不拖垮整批 */
+async function getMiniTrends(secids) {
+  const unique = Array.from(
+    new Set((secids || []).map((s) => String(s || '').trim()).filter((s) => /^\d\.\d{6}$/.test(s)))
+  )
+  const out = {}
+  if (!unique.length) return out
+  let cursor = 0
+  const worker = async () => {
+    while (cursor < unique.length) {
+      const secid = unique[cursor++]
+      try {
+        out[secid] = await getMiniTrend(secid)
+      } catch (err) {
+        out[secid] = {
+          secid,
+          code: String(secid).split('.')[1],
+          error: (err && err.message) || '分时读取失败',
+          points: []
+        }
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, unique.length) }, () => worker()))
+  return out
 }
 
 /* 昨日对比取最近一个量能正常的交易日；数据源偶尔混入量极低的测试日，用中位数的 20% 过滤 */
@@ -1197,6 +1421,8 @@ module.exports = {
   storedFlow,
   getConstituents,
   getTrends,
+  getMiniTrend,
+  getMiniTrends,
   tencentKline,
   boardFlowSnapshot,
   normalizePoolItem,

@@ -1,5 +1,6 @@
 <script setup>
 import { computed, ref } from 'vue'
+import MiniTrend from './MiniTrend.vue'
 import { fmtMoney, fmtNum, fmtPct, fmtPrice, pctTone } from '../lib/format'
 import {
   alertState,
@@ -84,6 +85,9 @@ function isHotScore(score) {
             <span v-if="r.nuclearLevel === 'mid'" class="chip chip--warn">
               防核按钮 {{ r.nuclearScore }}
             </span>
+          </div>
+          <div class="rec-trend">
+            <MiniTrend :code="r.code" :width="144" :height="38" />
           </div>
           <div class="rec-line">
             <span>{{ r.sector }}</span>
@@ -254,6 +258,11 @@ function isHotScore(score) {
 
 .rec-body {
   min-width: 0;
+}
+
+.rec-trend {
+  margin-top: 5px;
+  display: flex;
 }
 
 .rec-name {

@@ -4,6 +4,7 @@ import GateBanner from '../components/GateBanner.vue'
 import MarketIndex from '../components/MarketIndex.vue'
 import MarketMood from '../components/MarketMood.vue'
 import SectorCard from '../components/SectorCard.vue'
+import MiniTrend from '../components/MiniTrend.vue'
 import { useCatalysts } from '../lib/catalysts'
 import { overnightSalient } from '../lib/highlight'
 
@@ -219,6 +220,9 @@ const rankedThemes = computed(() =>
                 class="chip"
                 :class="triggerChipClass(item)"
               >{{ item.triggerProfile }} · {{ item.triggerCheck.verdictLabel }}</span>
+            </div>
+            <div class="or-trend">
+              <MiniTrend :code="item.code" :width="140" :height="38" />
             </div>
             <div class="or-price">
               <span>收盘 <b class="mono">{{ item.close == null ? '--' : item.close }}</b></span>
@@ -760,6 +764,11 @@ const rankedThemes = computed(() =>
   flex-wrap: wrap;
   gap: 5px;
   margin-top: 5px;
+}
+
+.or-trend {
+  margin-top: 6px;
+  display: flex;
 }
 
 .or-price {

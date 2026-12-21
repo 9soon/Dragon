@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import ScoreRing from './ScoreRing.vue'
 import LivePrice from './LivePrice.vue'
+import MiniTrend from './MiniTrend.vue'
 import { fmtMoney } from '../lib/format'
 import { sealState } from '../lib/seal'
 import { openPick } from '../lib/ui'
@@ -103,6 +104,10 @@ const footHint = computed(() => {
       </span>
     </div>
 
+    <div class="pick-trend">
+      <MiniTrend :code="pick.code" :width="132" :height="36" />
+    </div>
+
     <div
       v-if="seal"
       class="pick-seal"
@@ -168,6 +173,11 @@ const footHint = computed(() => {
 </template>
 
 <style scoped>
+.pick-trend {
+  margin-top: 6px;
+  display: flex;
+}
+
 .tag--hot {
   border-color: rgba(255, 84, 96, 0.3);
   background: rgba(255, 84, 96, 0.08);

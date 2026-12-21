@@ -2,6 +2,8 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import BottomSheet from './BottomSheet.vue'
 import AlertRecommendations from './AlertRecommendations.vue'
+import MiniTrend from './MiniTrend.vue'
+import { miniTrendState } from '../lib/minitrends'
 import { fmtNum, fmtPct, pctTone } from '../lib/format'
 import { openCatalyst, toast } from '../lib/ui'
 import {
@@ -27,6 +29,28 @@ const clearArmed = ref(false)
 let clearTimer = null
 
 const history = computed(() => alertState.history || [])
+
+/* 迷你分时只有最近一个交易日的数据：只给当天条目画图，历史条目留空，避免把今天走势当成那天的 */
+const bjDateFmt = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit'
+})
+function todayStampNow() {
+  const parts = bjDateFmt.formatToParts(new Date())
+  const pick = (t) => (parts.find((p) => p.type === t) || {}).value || ''
+  return `${pick('year')}${pick('month')}${pick('day')}`
+}
+const todayStamp = computed(() => {
+  const td = miniTrendState.tradeDate
+  return /^\d{8}$/.test(td) ? td : todayStampNow()
+})
+function showTrend(item) {
+  if (!item || item.test || !item.code) return false
+  const d = String(item.date || '').replace(/-/g, '')
+  return /^\d{8}$/.test(d) && d === todayStamp.value
+}
 
 const stampFmt = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai',
@@ -416,6 +440,9 @@ function verify(item) {
             <i v-if="item.lbc">· 昨 {{ item.lbc }} 板</i>
             <i v-if="item.nodeLabel">· {{ item.nodeLabel }}</i>
           </div>
+        </div>
+        <div v-if="showTrend(item)" class="ae-trend">
+          <MiniTrend :code="item.code" :width="76" :height="28" />
         </div>
         <div class="ae-score">
           <b>{{ item.score }}</b>
@@ -871,6 +898,11 @@ function verify(item) {
   align-items: flex-start;
   gap: 8px;
   margin-top: 5px;
+}
+
+.ae-trend {
+  flex: 0 0 auto;
+  padding-top: 1px;
 }
 
 .ae-id {

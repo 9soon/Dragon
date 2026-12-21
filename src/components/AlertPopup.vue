@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, watch } from 'vue'
+import MiniTrend from './MiniTrend.vue'
 import { fmtMoney, fmtPct, fmtPrice, pctTone } from '../lib/format'
 import { alertSalient } from '../lib/highlight'
 
@@ -250,6 +251,15 @@ function onCatalyst() {
             <div class="aq">
               <small>{{ isIntraday ? '成交额' : '竞价额' }}</small>
               <b class="mono">{{ fmtMoney(alert.amount, { sign: false }) }}</b>
+            </div>
+          </div>
+
+          <div v-if="alert.code" class="alert-trend">
+            <MiniTrend :code="alert.code" :width="150" :height="40" />
+            <div class="alert-trend-legend">
+              <span><i class="lg lg--base"></i>虚线 昨收</span>
+              <span><i class="lg lg--avg"></i>黄线 均价</span>
+              <span><i class="lg lg--px"></i>红线 / 绿线 现价</span>
             </div>
           </div>
 
@@ -607,6 +617,47 @@ function onCatalyst() {
   min-width: 0;
   display: grid;
   gap: 1px;
+}
+
+.alert-trend {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 8px;
+}
+
+.alert-trend-legend {
+  display: grid;
+  gap: 3px;
+  font-size: 9.5px;
+  line-height: 1.25;
+  color: var(--dim);
+}
+
+.alert-trend-legend .lg {
+  display: inline-block;
+  width: 11px;
+  height: 0;
+  margin-right: 4px;
+  vertical-align: middle;
+}
+
+.alert-trend-legend .lg--base {
+  border-top: 1px dashed rgba(255, 255, 255, 0.42);
+}
+
+.alert-trend-legend .lg--avg {
+  border-top: 1px solid #f3c777;
+}
+
+.alert-trend-legend .lg--px {
+  border-top: 1px solid #ff5460;
+  border-left: 0;
+  box-shadow: 4px 0 0 #2bd39a;
+  width: 5px;
+  margin-right: 10px;
 }
 
 .aq small {

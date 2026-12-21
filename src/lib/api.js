@@ -56,6 +56,14 @@ export function getTrend(secid, { compare = false } = {}) {
   )
 }
 
+/* 推荐 / 强势卡片上的迷你分时（压缩后的价格 + 均价序列） */
+export function getMiniTrends(secids) {
+  if (!secids || !secids.length) return Promise.resolve({ ok: true, items: {} })
+  return request(`/api/mini-trends?secids=${encodeURIComponent(secids.join(','))}`, {
+    timeout: 9000
+  })
+}
+
 export function getAuction() {
   return request('/api/auction', { timeout: 18000 })
 }

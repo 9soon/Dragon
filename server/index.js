@@ -10,6 +10,8 @@ const {
   dateStamp,
   dateDashed,
   weekdayOf,
+  isWeekend,
+  addDays,
   marketStatus,
   hhmm,
   round,
@@ -26,6 +28,7 @@ const {
   recordFlow,
   storedFlow,
   getTrends,
+  getMiniTrends,
   boardFlowSnapshot
 } = require('./eastmoney')
 const {
@@ -918,6 +921,37 @@ const server = http.createServer(async (req, res) => {
       const compare = url.searchParams.get('compare') === '1'
       const data = await getTrends(secid, { compare })
       sendJson(res, 200, { ok: true, data, at: Date.now() })
+      return
+    }
+
+    /* 推荐 / 强势卡片上的迷你分时：批量取压缩后的价格+均价序列，单只 15 秒缓存 */
+    if (pathname === '/api/mini-trends') {
+      const secids = Array.from(
+        new Set(
+          String(url.searchParams.get('secids') || '')
+            .split(',')
+            .map((s) => s.trim())
+            .filter((s) => /^\d\.\d{6}$/.test(s))
+        )
+      ).slice(0, 24)
+      if (!secids.length) {
+        sendJson(res, 400, { ok: false, error: 'secids required' })
+        return
+      }
+      const market = marketStatus()
+      const now = beijingNow()
+      let tradeDate = dateStamp(now)
+      while (isWeekend(tradeDate)) tradeDate = addDays(tradeDate, -1)
+      const items = await getMiniTrends(secids)
+      sendJson(res, 200, {
+        ok: true,
+        at: Date.now(),
+        serverTime: hhmm(now),
+        tradeDate,
+        live: !!market.live,
+        marketKey: market.key,
+        items
+      })
       return
     }
 

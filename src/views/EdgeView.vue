@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ScoreRing from '../components/ScoreRing.vue'
 import AlertRecommendations from '../components/AlertRecommendations.vue'
 import PremarketCards from '../components/PremarketCards.vue'
+import MiniTrend from '../components/MiniTrend.vue'
 import { getAuction, getDragonProfile, getOvernight } from '../lib/api'
 import { catalystType, isCatalystValid, useCatalysts } from '../lib/catalysts'
 import { currentRecommendations, ingestRecommendations, pastRecommendations } from '../lib/alerts'
@@ -1051,6 +1052,9 @@ onBeforeUnmount(() => {
                     <i v-if="t.boardRule">· {{ t.boardRule }}</i>
                   </div>
                 </div>
+                <div class="ac-trend">
+                  <MiniTrend :code="t.code" :width="74" :height="30" />
+                </div>
                 <div class="ac-ring">
                   <ScoreRing :value="t.score" :size="52" :stroke="4" />
                   <small>预期分</small>
@@ -1182,6 +1186,9 @@ onBeforeUnmount(() => {
                 <i v-if="c.sectorHeat != null">· 热度 {{ c.sectorHeat }}</i>
                 <i v-if="c.quoteTime">· 行情 {{ c.quoteTime }}</i>
               </div>
+            </div>
+            <div class="ac-trend">
+              <MiniTrend :code="c.code" :width="76" :height="30" />
             </div>
             <div class="ac-ring">
               <ScoreRing
@@ -1472,6 +1479,9 @@ onBeforeUnmount(() => {
                   {{ c.sector }} · {{ c.lbc }} 板 · {{ c.boardRule }}
                 </div>
               </div>
+              <div class="on-trend">
+                <MiniTrend :code="c.code" :width="78" :height="30" />
+              </div>
               <div class="on-ring">
                 <ScoreRing :value="c.score" :size="54" :stroke="4" />
                 <small>隔夜分</small>
@@ -1618,6 +1628,9 @@ onBeforeUnmount(() => {
                   {{ c.sector }} · {{ c.lbc }} 板 · {{ c.boardRule }}
                   <template v-if="c.weakLabel"> · {{ c.weakLabel }}</template>
                 </div>
+              </div>
+              <div class="prep-trend">
+                <MiniTrend :code="c.code" :width="72" :height="28" />
               </div>
               <div class="prep-score">
                 <b>{{ c.prepScore }}</b>
@@ -2952,6 +2965,13 @@ onBeforeUnmount(() => {
   flex-direction: column;
   align-items: center;
   gap: 1px;
+}
+
+.ac-trend,
+.on-trend,
+.prep-trend {
+  flex: 0 0 auto;
+  padding-top: 1px;
 }
 
 .ac-ring small {
