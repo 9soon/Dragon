@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { getDaban } from '../lib/api'
 import { fmtMoney, fmtPct, fmtPrice, pctTone } from '../lib/format'
 import { msToNextPhaseBoundary } from '../lib/market-clock'
+import StockTags from '../components/StockTags.vue'
 
 const props = defineProps({
   initialTab: { type: String, default: '' }
@@ -680,6 +681,7 @@ onBeforeUnmount(() => {
               <span class="db-code mono">{{ r.code }}</span>
               <span v-for="(m, i) in r.meta" :key="i" :class="m.tone || ''">{{ m.t }}</span>
             </div>
+            <StockTags :code="r.code" compact :limit="3" />
           </div>
         </div>
 
@@ -740,6 +742,7 @@ onBeforeUnmount(() => {
                 <span class="db-code mono">{{ r.code }}</span>
                 <span v-for="(m, i) in r.meta" :key="i" :class="m.tone || ''">{{ m.t }}</span>
               </div>
+              <StockTags :code="r.code" compact :limit="3" />
             </div>
           </div>
 
@@ -1155,6 +1158,10 @@ onBeforeUnmount(() => {
 
 .db-row:last-child {
   border-bottom: 0;
+}
+
+.db-row > .stag {
+  padding-left: 17px;
 }
 
 .db-row.is-lead {

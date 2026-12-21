@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import MarketMood from '../components/MarketMood.vue'
+import StockTags from '../components/StockTags.vue'
 import { fmtMoney, fmtNum, fmtPct, fmtPrice, pctTone } from '../lib/format'
 import { getRecAudit } from '../lib/api'
 
@@ -630,6 +631,7 @@ function tierTone(v) {
               <div v-for="row in day.rows" :key="row.code" class="rec-row">
                 <b>{{ row.name }}</b>
                 <span class="rec-code">{{ row.code }}</span>
+                <StockTags :code="row.code" inline compact :limit="3" />
                 <span>{{ row.lbc }} 板</span>
                 <span :class="retTone(row.gap)">缺口 {{ signed(row.gap) }}</span>
                 <span :class="retTone(row.dayRet)">开→收 {{ signed(row.dayRet) }}</span>
@@ -689,6 +691,7 @@ function tierTone(v) {
                   :class="triggerVerdictTone(c.triggerCheck.verdict)"
                 >{{ c.triggerProfile }} · {{ c.triggerCheck.verdictLabel }}</span>
               </div>
+              <StockTags :code="c.code" compact :limit="4" />
               <div class="night-meta">
                 <span>隔夜分 <b>{{ c.score }}</b></span>
                 <span>收盘 {{ fmtPrice(c.close) }}</span>
@@ -925,6 +928,7 @@ function tierTone(v) {
               </span>
               <b>{{ row.name }}</b>
               <span class="rec-code">{{ row.code }}</span>
+              <StockTags :code="row.code" inline compact :limit="3" />
               <span>{{ row.lbc }} 板</span>
               <span v-if="row.score != null">隔夜分 {{ row.score }}</span>
               <span :class="retTone(row.gap)">缺口 {{ signed(row.gap) }}</span>
@@ -1004,6 +1008,7 @@ function tierTone(v) {
                 <span class="chip chip--gold">未涨停</span>
                 <span class="night-sector">{{ t.sector }}</span>
               </div>
+              <StockTags :code="t.code" compact :limit="4" />
               <div class="night-meta">
                 <span>预期分 <b>{{ t.score }}</b></span>
                 <span :class="pctTone(t.pct)">{{ fmtPct(t.pct) }}</span>
@@ -1125,6 +1130,7 @@ function tierTone(v) {
             >
               <b>{{ row.name }}</b>
               <span class="rec-code">{{ row.code }}</span>
+              <StockTags :code="row.code" inline compact :limit="3" />
               <span v-if="row.score != null">预期分 {{ row.score }}</span>
               <span :class="retTone(row.gap)">缺口 {{ signed(row.gap) }}</span>
               <span :class="retTone(row.closeRet)">次日 {{ signed(row.closeRet) }}</span>
@@ -1247,6 +1253,7 @@ function tierTone(v) {
             >
               <b>{{ row.name }}</b>
               <span class="rec-code">{{ row.code }}</span>
+              <StockTags :code="row.code" inline compact :limit="3" />
               <span v-if="row.alertScore != null">反包分 {{ row.alertScore }}</span>
               <span v-if="row.pathLabel" class="rec-path">{{ row.pathLabel }}</span>
               <span :class="retTone(row.gap)">缺口 {{ signed(row.gap) }}</span>
@@ -1325,6 +1332,7 @@ function tierTone(v) {
             <span class="dim">{{ s.todayCount }} 家涨停 · 今日 #{{ s.rankToday }}</span>
             <span class="chip chip--warn">{{ s.gatesPassed }}/3 关</span>
           </div>
+          <StockTags v-if="s.leader" :code="s.leader.code" compact :limit="3" />
           <div class="near-gate-meta">
             <span>高 {{ s.ladder.high }} · 二 {{ s.ladder.mid }} · 首 {{ s.ladder.first }}</span>
             <span v-if="s.leader">龙头 {{ s.leader.name }} {{ s.leader.lbc }} 板</span>
@@ -1346,6 +1354,7 @@ function tierTone(v) {
               <span>{{ plan.leader.lbc }} 板</span>
               <span>{{ plan.leader.sector }}</span>
             </div>
+            <StockTags :code="plan.leader.code" :limit="5" />
           </div>
           <div class="leader-prob">
             <b>{{ plan.leader.promoProb }}<small>%</small></b>
@@ -1415,6 +1424,7 @@ function tierTone(v) {
                   :class="`is-${item.nuclearNextLevel}`"
                 >明日防核按钮 {{ item.nuclearNextScore }}</span>
               </div>
+              <StockTags :code="item.code" compact :limit="4" />
               <p class="promo-thesis">{{ item.thesis }}</p>
               <p class="promo-why">{{ item.why[0] }}</p>
               <div class="promo-meta">
@@ -1465,6 +1475,7 @@ function tierTone(v) {
                 :class="`is-${item.nuclearNextLevel}`"
               >明日防核按钮 {{ item.nuclearNextScore }}</span>
             </div>
+            <StockTags :code="item.code" compact :limit="4" />
             <p class="oneword-meta">
               首封 {{ item.firstSealLabel }} · 封单 {{ item.sealRatio }}% · 换手 {{ item.turnover }}% ·
               {{ item.floatCapYi }} 亿
@@ -1650,6 +1661,7 @@ function tierTone(v) {
                 :class="`is-${item.nuclearLevel}`"
               >核按钮风险 {{ item.nuclearScore }}</span>
             </div>
+            <StockTags :code="item.code" compact :limit="4" />
             <p>{{ item.riskShort }} · {{ item.nodeLabel }} {{ item.nodeScore }}</p>
           </div>
           <div class="height-ref">
@@ -1682,6 +1694,7 @@ function tierTone(v) {
                 核按钮 {{ item.nuclearScore }}
               </span>
             </div>
+            <StockTags :code="item.code" compact :limit="4" />
             <p>{{ item.reasons.join('；') }}</p>
           </div>
           <div class="nuclear-next">
@@ -1709,6 +1722,7 @@ function tierTone(v) {
                 <span class="promo-board">{{ item.lbc }} 板</span>
                 <span class="promo-sector">{{ item.sector || '无板块' }}</span>
               </div>
+              <StockTags :code="item.code" compact :limit="4" />
               <p>{{ item.reasons.join('；') }}</p>
             </div>
           </div>
@@ -1766,6 +1780,7 @@ function tierTone(v) {
                 <span class="hotshot-score">审美 {{ item.score }}</span>
                 <span v-if="item.oneWord" class="chip chip--warn">一字 / 秒板 · 只复盘</span>
               </div>
+              <StockTags :code="item.code" compact :limit="4" />
               <div class="hotshot-tags">
                 <span v-for="tag in item.tags" :key="tag" class="chip chip--dim">{{ tag }}</span>
               </div>
@@ -1802,6 +1817,7 @@ function tierTone(v) {
               >防核按钮 {{ item.nuclearScore }}</span>
               <span class="hotshot-score">审美 {{ item.score }}</span>
             </div>
+            <StockTags :code="item.code" compact :limit="4" />
             <div class="hotshot-tags">
               <span v-for="tag in item.tags" :key="tag" class="chip chip--dim">{{ tag }}</span>
             </div>
@@ -1845,6 +1861,7 @@ function tierTone(v) {
               <span>{{ item.sector }}</span>
               <em>审美 {{ item.score }}</em>
             </div>
+            <StockTags :code="item.code" compact :limit="3" />
             <p>{{ item.reason }}</p>
           </div>
         </div>
@@ -1867,6 +1884,7 @@ function tierTone(v) {
                 <span v-if="item.sealKind" class="chip chip--dim">{{ item.sealKind }}</span>
                 <em>封 {{ item.firstSealLabel }}</em>
               </div>
+              <StockTags :code="item.code" compact :limit="3" />
               <p>{{ item.why[0] }}</p>
               <p class="hotshot-line">{{ item.why[1] }}</p>
             </div>
@@ -1957,6 +1975,7 @@ function tierTone(v) {
             <span v-for="stock in row.stocks" :key="stock.code" class="ladder-stock">
               {{ stock.name }}
               <em>{{ stock.firstSealLabel }}</em>
+              <StockTags :code="stock.code" inline compact :limit="2" />
             </span>
           </div>
         </div>
@@ -2013,6 +2032,7 @@ function tierTone(v) {
             <div class="elim-main">
               <b>{{ item.name }}</b>
               <small>{{ item.sector }}</small>
+              <StockTags :code="item.code" compact :limit="3" />
             </div>
             <span class="chip" :class="elimChip(item)" style="height: 18px">{{ item.statusLabel }}</span>
             <span class="elim-pct mono" :class="tierTone(item.pct)">{{ fmtPct(item.pct) }}</span>
@@ -2083,6 +2103,7 @@ function tierTone(v) {
             </span>
             <em v-if="item.riskLabel" class="blown-tag">{{ item.riskLabel }}</em>
           </div>
+          <StockTags :code="item.code" compact :limit="3" />
         </div>
         <p class="section-note">
           按连板高度与炸板次数排序；标「放量炸板 · 主力净流出」的只作风险样本，不进入明日待选。
@@ -2091,11 +2112,14 @@ function tierTone(v) {
       <div class="panel list-panel">
         <h4>跌停 / 弱势</h4>
         <div v-if="!down.length" class="empty-mini">今日没有跌停股。</div>
-        <div v-for="item in down" :key="item.code" class="list-row">
-          <span class="nm">{{ item.name }}</span>
-          <span class="sub">{{ item.sector }}</span>
-          <em v-if="item.prevLbc" class="down-tag">昨{{ item.prevLbc }}板</em>
-          <span class="pct is-down">{{ fmtPct(item.pct) }}</span>
+        <div v-for="item in down" :key="item.code" class="list-row list-row--stack">
+          <div class="down-line">
+            <span class="nm">{{ item.name }}</span>
+            <span class="sub">{{ item.sector }}</span>
+            <em v-if="item.prevLbc" class="down-tag">昨{{ item.prevLbc }}板</em>
+            <span class="pct is-down">{{ fmtPct(item.pct) }}</span>
+          </div>
+          <StockTags :code="item.code" compact :limit="3" />
         </div>
       </div>
     </section>

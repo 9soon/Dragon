@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, watch } from 'vue'
 import MiniTrend from './MiniTrend.vue'
+import StockTags from './StockTags.vue'
 import { fmtMoney, fmtPct, fmtPrice, pctTone } from '../lib/format'
 import { alertSalient } from '../lib/highlight'
 
@@ -218,6 +219,7 @@ function onCatalyst() {
                 <i v-if="alert.nodeLabel">· {{ alert.nodeLabel }}</i>
                 <i v-if="alert.stageLabel">· {{ alert.stageLabel }}</i>
               </div>
+              <StockTags :code="alert.code" compact />
             </div>
             <div class="alert-score">
               <b>{{ alert.score }}</b>

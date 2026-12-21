@@ -29,7 +29,9 @@ const {
   storedFlow,
   getTrends,
   getMiniTrends,
-  boardFlowSnapshot
+  boardFlowSnapshot,
+  getStockTags,
+  getStockTagIndex
 } = require('./eastmoney')
 const {
   buildSectors,
@@ -1213,6 +1215,26 @@ const server = http.createServer(async (req, res) => {
       return
     }
 
+    /* 个股标签：所属概念（细分，东财 f103）+ 省份（东财 f102 地域板块）；只用于展示，不参与评分 */
+    if (pathname === '/api/stock-tags') {
+      const codes = String(url.searchParams.get('codes') || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 400)
+      if (!codes.length) {
+        sendJson(res, 200, { ok: true, count: 0, tags: {} })
+        return
+      }
+      try {
+        const tags = await getStockTags(codes)
+        sendJson(res, 200, { ok: true, count: Object.keys(tags).length, tags })
+      } catch (err) {
+        sendJson(res, 200, { ok: false, error: `个股标签：${(err && err.message) || '未知错误'}` })
+      }
+      return
+    }
+
     /* 竞价页「板块雷达」：板块抢筹榜（题材 / 行业，自算强度）+ 题材库；?t=HH:mm 回放当日已记录的分钟采样 */
     if (pathname === '/api/sector-radar') {
       const replayT = url.searchParams.get('t')
@@ -1378,6 +1400,10 @@ server.listen(PORT, '0.0.0.0', () => {
       console.error('[calibration]', err && err.message)
     )
   }, 4000)
+  /* 个股标签（概念 / 省份）索引预热：先读磁盘缓存，没有或过期再拉一次东财公开列表 */
+  setTimeout(() => {
+    getStockTagIndex().catch((err) => console.error('[stock-tags]', err && err.message))
+  }, 2500)
   setInterval(() => {
     ensurePromotionCalibration().catch(() => null)
   }, 1000 * 60 * 60 * 3)

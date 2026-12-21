@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import ScoreRing from './ScoreRing.vue'
 import LivePrice from './LivePrice.vue'
 import MiniTrend from './MiniTrend.vue'
+import StockTags from './StockTags.vue'
 import { fmtMoney } from '../lib/format'
 import { sealState } from '../lib/seal'
 import { openPick } from '../lib/ui'
@@ -85,6 +86,7 @@ const footHint = computed(() => {
         <div class="pick-sector">
           {{ pick.sector }} · {{ roleHint }}
         </div>
+        <StockTags :code="pick.code" />
       </div>
       <div class="pick-score">
         <ScoreRing

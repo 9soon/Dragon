@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getDaban } from '../lib/api'
 import { fmtMoney, fmtPct, pctTone } from '../lib/format'
 import { msToNextPhaseBoundary } from '../lib/market-clock'
+import StockTags from './StockTags.vue'
 
 const props = defineProps({
   marketKey: { type: String, default: 'closed' }
@@ -74,6 +75,7 @@ const previewRows = computed(() => {
   return e.rows.slice(0, 3).map((r, i) => {
     const row = {
       key: r.code || `p${i}`,
+      code: r.code || '',
       rank: i + 1,
       name: r.name || '--',
       tag: '',
@@ -248,11 +250,14 @@ onBeforeUnmount(() => {
 
           <div v-if="previewRows.length" class="de-rows">
             <div v-for="r in previewRows" :key="r.key" class="de-row">
-              <span class="de-rank mono">{{ r.rank }}</span>
-              <b class="de-name">{{ r.name }}</b>
-              <span v-if="r.tag" class="de-tag" :class="r.tagCls">{{ r.tag }}</span>
-              <span class="de-pct mono" :class="r.pctCls">{{ r.pctText }}</span>
-              <span class="de-main mono" :class="r.tone">{{ r.main }}</span>
+              <div class="de-line">
+                <span class="de-rank mono">{{ r.rank }}</span>
+                <b class="de-name">{{ r.name }}</b>
+                <span v-if="r.tag" class="de-tag" :class="r.tagCls">{{ r.tag }}</span>
+                <span class="de-pct mono" :class="r.pctCls">{{ r.pctText }}</span>
+                <span class="de-main mono" :class="r.tone">{{ r.main }}</span>
+              </div>
+              <StockTags :code="r.code" compact :limit="2" />
             </div>
           </div>
           <p v-else class="de-empty">当前这一栏没有符合口径的个股，点进去看完整说明。</p>
@@ -407,13 +412,21 @@ onBeforeUnmount(() => {
 }
 
 .de-row {
+  padding: 5px 0;
+  border-bottom: 1px dashed rgba(255, 255, 255, 0.05);
+}
+
+.de-line {
   display: flex;
   align-items: baseline;
   gap: 6px;
-  padding: 5px 0;
-  border-bottom: 1px dashed rgba(255, 255, 255, 0.05);
   font-size: 12px;
   line-height: 1.35;
+}
+
+.de-row :deep(.stag) {
+  margin-top: 2px;
+  padding-left: 18px;
 }
 
 .de-row:last-child {

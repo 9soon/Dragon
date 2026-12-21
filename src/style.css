@@ -1416,12 +1416,24 @@ strong {
 }
 
 .stock-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
   padding: 6px 4px;
   border-radius: 7px;
   font-size: 12px;
+}
+
+.stock-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.stock-row > .stag {
+  padding-left: 38px;
+}
+
+.leader-tags {
+  margin-top: 2px;
+  padding-left: 44px;
 }
 
 .stock-row:hover {
@@ -2319,6 +2331,12 @@ strong {
 .list-row--stack {
   display: block;
   padding: 7px 0;
+}
+
+.down-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .blown-head {

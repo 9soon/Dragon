@@ -6,6 +6,7 @@ import PremarketCards from '../components/PremarketCards.vue'
 import AuctionAnomaly from '../components/AuctionAnomaly.vue'
 import SectorRadar from '../components/SectorRadar.vue'
 import MiniTrend from '../components/MiniTrend.vue'
+import StockTags from '../components/StockTags.vue'
 import { getAuction, getDragonProfile, getOvernight } from '../lib/api'
 import { catalystType, isCatalystValid, useCatalysts } from '../lib/catalysts'
 import { currentRecommendations, ingestRecommendations, pastRecommendations } from '../lib/alerts'
@@ -879,12 +880,14 @@ onBeforeUnmount(() => {
                   <b>{{ c.name }}</b>
                   <span class="mono">{{ fmtPct(c.pct, { digits: 1 }) }}</span>
                   <span v-if="c.sealFund != null" class="ssb-fund mono">封 {{ fmtMoney(c.sealFund, { sign: false }) }}</span>
+                  <StockTags :code="c.code" inline :limit="2" />
                 </template>
               </p>
               <p v-if="spillPeersOf(s.sectorKey).length" class="ssb-peers">
                 还能买的：
                 <span v-for="p in spillPeersOf(s.sectorKey)" :key="p.code" class="ssb-peer">
                   {{ p.name }} <span class="mono">{{ fmtPct(p.pct, { digits: 1 }) }}</span>
+                  <StockTags :code="p.code" inline :limit="1" />
                 </span>
               </p>
             </div>
@@ -928,6 +931,7 @@ onBeforeUnmount(() => {
                   <span v-if="core.sealFund != null" class="mono spill-seal">
                     封 {{ fmtMoney(core.sealFund, { sign: false }) }}
                   </span>
+                  <StockTags :code="core.code" inline :limit="2" />
                 </template>
               </p>
               <p class="spill-core-hint">核心一字封死买不进，才看同板块还能买的票；不是让人去排一字板。</p>
@@ -953,6 +957,7 @@ onBeforeUnmount(() => {
                     <i v-if="s.sectorHeat != null">· 热度 {{ s.sectorHeat }}</i>
                     <i v-if="s.lbc">· 昨 {{ s.lbc }} 板</i>
                   </div>
+                  <StockTags :code="s.code" />
                 </div>
                 <div class="ac-ring">
                   <ScoreRing :value="s.score" :size="52" :stroke="4" />
@@ -1014,6 +1019,7 @@ onBeforeUnmount(() => {
             <div v-if="spillNear.length" class="spill-near">
               <div v-for="n in spillNear" :key="n.code" class="spill-near-row">
                 <b>{{ n.name }}</b>
+                <StockTags :code="n.code" compact :limit="2" />
                 <span v-if="n.pct != null" class="mono">{{ fmtPct(n.pct) }}</span>
                 <span v-if="n.amount != null" class="mono">{{ fmtMoney(n.amount, { sign: false }) }}</span>
                 <em>{{ n.reason }}</em>
@@ -1059,6 +1065,7 @@ onBeforeUnmount(() => {
                     <i v-if="t.sectorHeat != null">· 热度 {{ t.sectorHeat }}</i>
                     <i v-if="t.boardRule">· {{ t.boardRule }}</i>
                   </div>
+                  <StockTags :code="t.code" />
                 </div>
                 <div class="ac-ring">
                   <ScoreRing :value="t.score" :size="52" :stroke="4" />
@@ -1150,6 +1157,7 @@ onBeforeUnmount(() => {
             <div v-if="tailBoard.nearMiss && tailBoard.nearMiss.length" class="tail-near">
               <div v-for="n in tailBoard.nearMiss" :key="n.code" class="tail-near-row">
                 <b>{{ n.name }}</b>
+                <StockTags :code="n.code" compact :limit="2" />
                 <span v-if="n.pct != null" class="mono">{{ fmtPct(n.pct) }}</span>
                 <span class="mono">预期分 {{ n.score }}</span>
                 <em>{{ n.reason }}</em>
@@ -1195,6 +1203,7 @@ onBeforeUnmount(() => {
                 <i v-if="c.sectorHeat != null">· 热度 {{ c.sectorHeat }}</i>
                 <i v-if="c.quoteTime">· 行情 {{ c.quoteTime }}</i>
               </div>
+              <StockTags :code="c.code" />
             </div>
             <div class="ac-ring">
               <ScoreRing
@@ -1488,6 +1497,7 @@ onBeforeUnmount(() => {
                 <div class="on-sub">
                   {{ c.sector }} · {{ c.lbc }} 板 · {{ c.boardRule }}
                 </div>
+                <StockTags :code="c.code" />
               </div>
               <div class="on-ring">
                 <ScoreRing :value="c.score" :size="54" :stroke="4" />
@@ -1639,6 +1649,7 @@ onBeforeUnmount(() => {
                   {{ c.sector }} · {{ c.lbc }} 板 · {{ c.boardRule }}
                   <template v-if="c.weakLabel"> · {{ c.weakLabel }}</template>
                 </div>
+                <StockTags :code="c.code" />
               </div>
               <div class="prep-score">
                 <b>{{ c.prepScore }}</b>
@@ -1717,6 +1728,7 @@ onBeforeUnmount(() => {
                   节点 {{ c.nodeLabel }} {{ c.nodeScore }} · 情绪 {{ c.sentimentFit }} / 高度 {{ c.heightFit }} / 市值 {{ c.capFit }}
                 </small>
                 <small v-if="c.coreWhy" class="watch-core">{{ c.coreWhy }}</small>
+                <StockTags :code="c.code" compact :limit="3" />
               </div>
               <div class="watch-score">
                 <b class="mono">{{ c.prepScore != null ? c.prepScore : c.score }}</b>
@@ -1760,6 +1772,7 @@ onBeforeUnmount(() => {
                   {{ c.code }} · {{ c.sector || '未分类' }} · {{ c.lbc }} 板 · 首封 {{ c.firstSealLabel }}
                 </small>
                 <small v-if="c.why && c.why.length" class="watch-node">{{ c.why[0] }}</small>
+                <StockTags :code="c.code" compact :limit="3" />
               </div>
               <span class="chip chip--dim">{{ c.sealKind || '只观察' }}</span>
             </div>
@@ -1926,6 +1939,7 @@ onBeforeUnmount(() => {
               <div class="who">
                 <b>{{ s.name }}</b>
                 <small>{{ s.sector }}</small>
+                <StockTags :code="s.code" compact :limit="2" />
               </div>
               <span class="chip chip--dim">{{ s.lbc }}板</span>
               <span class="res" :class="s.nextLimitUp ? 'is-up' : 'is-down'">

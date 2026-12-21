@@ -1,6 +1,7 @@
 <script setup>
 import { computed, ref } from 'vue'
 import MiniTrend from './MiniTrend.vue'
+import StockTags from './StockTags.vue'
 import { fmtMoney, fmtNum, fmtPct, fmtPrice, pctTone } from '../lib/format'
 import {
   alertState,
@@ -96,6 +97,7 @@ function isHotScore(score) {
               class="mono rec-time"
             >最近 {{ r.lastSeenTime }}</span>
           </div>
+          <StockTags :code="r.code" />
           <div v-if="r.pathLabel" class="rec-line rec-path">
             <span>{{ r.pathLabel }}</span>
           </div>
@@ -140,6 +142,7 @@ function isHotScore(score) {
           <span class="mono">{{ r.alertScore }} 分</span>
           <span class="mono dim">现 {{ fmtPct(r.pct) }}</span>
           <span class="rec-out">{{ r.inactiveLabel || '已移出当前推荐榜' }}</span>
+          <StockTags :code="r.code" compact :limit="3" />
         </div>
       </div>
       <button

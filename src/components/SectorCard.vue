@@ -1,6 +1,7 @@
 <script setup>
 import { computed, ref } from 'vue'
 import ScoreRing from './ScoreRing.vue'
+import StockTags from './StockTags.vue'
 import { fmtMoney, fmtPct, heatTone } from '../lib/format'
 import { openCatalyst } from '../lib/ui'
 import { useCatalysts, catalystType, isCatalystValid } from '../lib/catalysts'
@@ -162,6 +163,9 @@ function openVerify() {
         <span>封单 {{ leader.sealRatio }}%</span>
       </div>
     </div>
+    <div v-if="leader" class="leader-tags">
+      <StockTags :code="leader.code" compact :limit="4" />
+    </div>
 
     <div class="sector-actions">
       <button class="btn btn--sm" :class="catValid ? 'btn--gold' : ''" @click="openVerify">
@@ -175,10 +179,13 @@ function openVerify() {
 
     <div v-if="expanded" class="stock-list">
       <div v-for="stock in sector.stocks" :key="stock.code" class="stock-row">
-        <span class="lb" :class="{ 'lb--hot': stock.lbc >= 3 }">{{ stock.lbc }}板</span>
-        <span class="nm">{{ stock.name }}</span>
-        <span class="cd">{{ stock.code }}</span>
-        <span class="st">{{ stock.firstSealLabel }} · {{ stock.turnover }}%</span>
+        <div class="stock-line">
+          <span class="lb" :class="{ 'lb--hot': stock.lbc >= 3 }">{{ stock.lbc }}板</span>
+          <span class="nm">{{ stock.name }}</span>
+          <span class="cd">{{ stock.code }}</span>
+          <span class="st">{{ stock.firstSealLabel }} · {{ stock.turnover }}%</span>
+        </div>
+        <StockTags :code="stock.code" compact :limit="3" />
       </div>
       <div class="score-parts dim">
         热度构成 · 家数 {{ sector.scoreParts.count }} / 连续 {{ sector.scoreParts.continuity }} / 梯队

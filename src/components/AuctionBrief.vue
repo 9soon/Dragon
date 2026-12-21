@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import StockTags from './StockTags.vue'
 import { getAuctionBrief } from '../lib/api'
 import { fmtMoney, fmtPct, pctTone } from '../lib/format'
 
@@ -300,6 +301,7 @@ function stockSealText(s) {
                   <div v-if="s.tags && s.tags.length" class="ab-stock-tags">
                     <span v-for="t in s.tags.slice(0, 4)" :key="t" class="ab-tag">{{ t }}</span>
                   </div>
+                  <StockTags :code="s.code" compact />
                 </div>
                 <p v-if="d.anomalyCount > d.sealStocks.length" class="ab-more">
                   还有 {{ d.anomalyCount - d.sealStocks.length }} 只异动未列出（只列前 {{ d.sealStocks.length }} 只）

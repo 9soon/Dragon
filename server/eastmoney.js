@@ -440,6 +440,338 @@ async function getBoardMemberCodes(boardCode) {
   return codes
 }
 
+/* ===== 个股标签：所属概念（细分）+ 行业 + 省份 =====
+   东财 clist 公开字段：f100 二级行业名、f102 地域板块（省份，如「广东板块」）、
+   f103 所属概念（逗号分隔，细到 DeepSeek概念 / 华为昇腾 / AI语料 这一级）。
+   深沪主板 / 创业板 / 科创板 / 北交所约 5600 只一次拉取后落盘 3 天，内存 6 小时刷新一次；只用于展示，不参与选票 / 预警打分。
+   注意：f103 / f102 里混有东财内部测试板块（隐藏板块 / 测试 / test / 盘后建概念），入库前剔除。 */
+
+const STOCK_TAG_FILE = path.join(process.env.STOCK_TAG_DIR || path.join(__dirname, '..', '.cache'), 'stock-tags.json')
+const STOCK_TAG_DISK_TTL = 1000 * 60 * 60 * 72
+const STOCK_TAG_MEM_TTL = 1000 * 60 * 60 * 6
+const STOCK_TAG_JUNK_RE = /隐藏板块|测试|test|盘[前后]建|同步/i
+/* clist 索引没有覆盖到的个股（备用节点名单不全等），用东财 F10 核心题材按 SECUCODE 批量补齐：
+   BOARD_TYPE=板块 → 省份；行业 → 跳过；其余为概念。
+   F10 里混有「昨日炸板 / 最近多板 / 中报预增 / 融资融券 / 沪股通」等事件与通道标签，不是所属概念，入库前剔除 */
+const STOCK_TAG_F10_FILE = path.join(
+  process.env.STOCK_TAG_DIR || path.join(__dirname, '..', '.cache'),
+  'stock-tags-f10.json'
+)
+const STOCK_TAG_F10_TTL = 1000 * 60 * 60 * 72
+const STOCK_TAG_F10_MISS_TTL = 1000 * 60 * 60 * 6
+const STOCK_TAG_F10_RETRY_MS = 1000 * 60 * 5
+const STOCK_TAG_F10_BATCH = 50
+const STOCK_TAG_F10_MAX_CODES = 200
+const STOCK_TAG_F10_EVENT_RE =
+  /^昨日|^最近|^近期|^百日|预增|预减|预亏|首亏|扭亏|连续亏损|中报|年报|季报|解禁|^融资融券$|^沪股通$|^深股通$|^陆股通$|^转债标的$|^机构重仓$|^基金|^QFII|^社保|^私募|^小盘|^中盘$|^大盘$|^微盘股$|^趋势股$|^高市盈率$|^低市盈率$|^破净|^超跌股$|^次新股?$|^回购|^增持$|^减持$|^举牌$|^定增|^股权激励$|^员工持股$|^送转/
+
+let stockTagMemo = null
+let stockTagLoading = null
+let stockTagF10 = null
+
+/* 支持 6 位代码（000001 / 920953）与 secid（0.000001 / 1.600000 / 0.920953）；
+   指数 secid（1.000xxx 上证、0.399xxx 深证）不当个股；北交所代码保留（只用于展示标签，不进推荐/榜单口径） */
+function normalizeStockCode(input) {
+  const raw = String(input == null ? '' : input).trim()
+  let code = raw
+  if (/^[01]\.\d{6}$/.test(raw)) {
+    const mkt = raw.slice(0, 1)
+    const c = raw.slice(2)
+    if ((mkt === '1' && /^000/.test(c)) || (mkt === '0' && /^399/.test(c))) return ''
+    code = c
+  }
+  if (!/^\d{6}$/.test(code)) return ''
+  return code
+}
+
+function parseStockTagRow(d) {
+  if (!d) return null
+  const code = String(d.f12 == null ? '' : d.f12).trim()
+  if (!/^\d{6}$/.test(code)) return null
+  let province = String(d.f102 == null ? '' : d.f102).trim()
+  if (province === '-' || province === '—') province = ''
+  province = province.replace(/板块$/, '').trim()
+  const raw = String(d.f103 == null ? '' : d.f103)
+  const concepts = []
+  const seen = new Set()
+  raw.split(/[,，]/).forEach((part) => {
+    const name = part.trim()
+    if (!name || name === '-' || name === '—') return
+    if (STOCK_TAG_JUNK_RE.test(name)) return
+    if (seen.has(name)) return
+    seen.add(name)
+    concepts.push(name)
+  })
+  if (!province && !concepts.length) return null
+  return { code, province, concepts: concepts.slice(0, 40) }
+}
+
+async function fetchStockTagPage(page, pageSize) {
+  const url =
+    `https://push2.eastmoney.com/api/qt/clist/get?pn=${page}&pz=${pageSize}&po=1&np=1` +
+    `&ut=${UT_QUOTE}&fltt=2&invt=2&fid=f12` +
+    `&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048&fields=f12,f102,f103&_=${Date.now()}`
+  const json = await emFetch(url, { timeout: 18000 })
+  const data = json && json.data
+  return {
+    total: num(data && data.total, 0),
+    items: (data && Array.isArray(data.diff) ? data.diff : []) || []
+  }
+}
+
+function readStockTagDisk() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(STOCK_TAG_FILE, 'utf8'))
+    if (raw && raw.tags && typeof raw.tags === 'object' && num(raw.count, 0) >= 1000) {
+      return { at: num(raw.at, 0), tags: raw.tags, count: num(raw.count, 0) }
+    }
+  } catch (err) {
+    /* 首次冷启动没有磁盘缓存 */
+  }
+  return null
+}
+
+async function buildStockTagIndex() {
+  const first = await fetchStockTagPage(1, 6000)
+  let raw = first.items.slice()
+  let page = 1
+  /* 上游单页可能被限流截短（不足 pz 条），按实际拿到的条数继续翻页，最多 4 页 */
+  while (raw.length < first.total && page < 4 && first.items.length) {
+    page++
+    const next = await fetchStockTagPage(page, 6000)
+    if (!next.items.length) break
+    raw = raw.concat(next.items)
+  }
+  const tags = {}
+  let count = 0
+  raw.forEach((d) => {
+    const row = parseStockTagRow(d)
+    if (!row) return
+    if (tags[row.code]) return
+    tags[row.code] = { province: row.province, concepts: row.concepts }
+    count++
+  })
+  if (count < 3000) throw new Error(`个股标签索引不完整（${count} 只）`)
+  return { tags, count }
+}
+
+async function getStockTagIndex() {
+  const now = Date.now()
+  if (stockTagMemo && now - stockTagMemo.at < STOCK_TAG_MEM_TTL) return stockTagMemo.tags
+  if (!stockTagMemo) {
+    const disk = readStockTagDisk()
+    if (disk && now - disk.at < STOCK_TAG_DISK_TTL) {
+      stockTagMemo = { at: now, tags: disk.tags }
+      return disk.tags
+    }
+  }
+  if (stockTagLoading) return stockTagLoading
+  stockTagLoading = (async () => {
+    try {
+      const built = await buildStockTagIndex()
+      stockTagMemo = { at: Date.now(), tags: built.tags }
+      try {
+        fs.mkdirSync(path.dirname(STOCK_TAG_FILE), { recursive: true })
+        fs.writeFileSync(STOCK_TAG_FILE, JSON.stringify({ at: Date.now(), count: built.count, tags: built.tags }))
+      } catch (err) {
+        /* 落盘失败不影响内存使用 */
+      }
+      return built.tags
+    } catch (err) {
+      const disk = readStockTagDisk()
+      if (disk && disk.tags) {
+        /* 线上失败先用磁盘旧数据顶上，5 分钟后再试线上，不把过期数据当成刚刷新 */
+        stockTagMemo = { at: Date.now() - STOCK_TAG_MEM_TTL + 1000 * 60 * 5, tags: disk.tags }
+        return disk.tags
+      }
+      throw err
+    } finally {
+      stockTagLoading = null
+    }
+  })()
+  return stockTagLoading
+}
+
+/* F10 核心题材（所属板块）行 → 与 clist 索引同形的 { province, concepts } */
+function parseF10CoreThemeRows(rows) {
+  const byCode = {}
+  ;(Array.isArray(rows) ? rows : []).forEach((r) => {
+    if (!r) return
+    const code = String(r.SECURITY_CODE == null ? '' : r.SECURITY_CODE).trim()
+    if (!/^\d{6}$/.test(code)) return
+    const name = String(r.BOARD_NAME == null ? '' : r.BOARD_NAME).trim()
+    if (!name || name === '-' || name === '—') return
+    if (STOCK_TAG_JUNK_RE.test(name)) return
+    const type = String(r.BOARD_TYPE == null ? '' : r.BOARD_TYPE).trim()
+    if (type === '行业') return
+    const cur = byCode[code] || (byCode[code] = { province: '', concepts: [], seen: new Set() })
+    if (type === '板块' || /板块$/.test(name)) {
+      const prov = name.replace(/板块$/, '').trim()
+      if (prov && !cur.province) cur.province = prov
+      return
+    }
+    if (STOCK_TAG_F10_EVENT_RE.test(name)) return
+    if (cur.seen.has(name)) return
+    cur.seen.add(name)
+    cur.concepts.push(name)
+  })
+  const out = {}
+  Object.keys(byCode).forEach((code) => {
+    const cur = byCode[code]
+    const concepts = cur.concepts.slice(0, 40)
+    if (!cur.province && !concepts.length) return
+    out[code] = { province: cur.province, concepts }
+  })
+  return out
+}
+
+function f10Secucode(code) {
+  if (/^6/.test(code)) return `${code}.SH`
+  if (/^[03]/.test(code)) return `${code}.SZ`
+  if (/^(4|8|92)/.test(code)) return `${code}.BJ`
+  return ''
+}
+
+function loadStockTagF10() {
+  if (stockTagF10) return stockTagF10
+  const cache = { tags: {}, miss: new Map() }
+  try {
+    const raw = JSON.parse(fs.readFileSync(STOCK_TAG_F10_FILE, 'utf8'))
+    if (raw && raw.tags && typeof raw.tags === 'object' && Date.now() - num(raw.at, 0) < STOCK_TAG_F10_TTL) {
+      Object.keys(raw.tags).forEach((code) => {
+        const t = raw.tags[code]
+        if (!t) return
+        const province = String(t.province || '')
+        const concepts = Array.isArray(t.concepts) ? t.concepts.filter((c) => typeof c === 'string' && c) : []
+        if (!province && !concepts.length) return
+        cache.tags[code] = { province, concepts: concepts.slice(0, 40) }
+      })
+    }
+  } catch (err) {
+    /* 首次还没有补齐缓存 */
+  }
+  stockTagF10 = cache
+  return cache
+}
+
+function saveStockTagF10() {
+  try {
+    fs.mkdirSync(path.dirname(STOCK_TAG_F10_FILE), { recursive: true })
+    fs.writeFileSync(
+      STOCK_TAG_F10_FILE,
+      JSON.stringify({ at: Date.now(), tags: stockTagF10 ? stockTagF10.tags : {} })
+    )
+  } catch (err) {
+    /* 落盘失败不影响内存使用 */
+  }
+}
+
+async function fetchF10StockTagsPage(codes, page) {
+  const secucodes = codes.map(f10Secucode).filter(Boolean)
+  if (!secucodes.length) return { pages: 1, rows: [] }
+  const flt = `(SECUCODE in (${secucodes.map((s) => `"${s}"`).join(',')}))`
+  const url =
+    'https://datacenter.eastmoney.com/securities/api/data/v1/get?reportName=RPT_F10_CORETHEME_BOARDTYPE' +
+    '&columns=SECUCODE,SECURITY_CODE,BOARD_NAME,BOARD_CODE,BOARD_TYPE' +
+    `&filter=${encodeURIComponent(flt)}&pageNumber=${page}&pageSize=1000&sortTypes=1&sortColumns=BOARD_CODE&_=${Date.now()}`
+  const json = await fetchJson(url, { timeout: 15000 })
+  const result = (json && json.result) || null
+  return {
+    pages: num(result && result.pages, 1),
+    rows: (result && Array.isArray(result.data) ? result.data : []) || []
+  }
+}
+
+async function fetchF10StockTags(codes) {
+  const first = await fetchF10StockTagsPage(codes, 1)
+  let rows = first.rows.slice()
+  let page = 1
+  while (page < first.pages && page < 4 && first.rows.length) {
+    page++
+    const next = await fetchF10StockTagsPage(codes, page)
+    if (!next.rows.length) break
+    rows = rows.concat(next.rows)
+  }
+  return parseF10CoreThemeRows(rows)
+}
+
+/* 只给 clist 索引里没有的代码做 F10 补齐：命中落盘 72 小时；确实查不到的 6 小时内不再重复问；网络失败 5 分钟后再试 */
+async function getStockTagSupplement(codes) {
+  const cache = loadStockTagF10()
+  const now = Date.now()
+  const out = {}
+  const need = []
+  ;(codes || []).forEach((c) => {
+    const code = normalizeStockCode(c)
+    if (!code || need.includes(code)) return
+    const hit = cache.tags[code]
+    if (hit) {
+      out[code] = { province: hit.province || '', concepts: Array.isArray(hit.concepts) ? hit.concepts.slice() : [] }
+      return
+    }
+    const missAt = cache.miss.get(code) || 0
+    if (missAt && now - missAt < STOCK_TAG_F10_MISS_TTL) return
+    need.push(code)
+  })
+  if (!need.length) return out
+  const targets = need.slice(0, STOCK_TAG_F10_MAX_CODES)
+  let dirty = false
+  for (let i = 0; i < targets.length; i += STOCK_TAG_F10_BATCH) {
+    const chunk = targets.slice(i, i + STOCK_TAG_F10_BATCH)
+    let got = {}
+    try {
+      got = await fetchF10StockTags(chunk)
+    } catch (err) {
+      /* 补齐失败先留空，不编造标签；5 分钟后再试，不影响主索引返回 */
+      chunk.forEach((c) => cache.miss.set(c, Date.now() - STOCK_TAG_F10_MISS_TTL + STOCK_TAG_F10_RETRY_MS))
+      continue
+    }
+    chunk.forEach((c) => {
+      if (got[c]) {
+        cache.tags[c] = got[c]
+        cache.miss.delete(c)
+        out[c] = { province: got[c].province || '', concepts: got[c].concepts.slice() }
+        dirty = true
+      } else {
+        cache.miss.set(c, Date.now())
+      }
+    })
+  }
+  if (dirty) saveStockTagF10()
+  return out
+}
+
+async function getStockTags(codes) {
+  const list = []
+  const seen = new Set()
+  ;(codes || []).forEach((c) => {
+    const code = normalizeStockCode(c)
+    if (!code || seen.has(code)) return
+    seen.add(code)
+    list.push(code)
+  })
+  if (!list.length) return {}
+  const index = await getStockTagIndex()
+  const out = {}
+  const missing = []
+  list.slice(0, 400).forEach((code) => {
+    const hit = index[code]
+    if (hit) out[code] = { province: hit.province || '', concepts: Array.isArray(hit.concepts) ? hit.concepts : [] }
+    else missing.push(code)
+  })
+  if (missing.length) {
+    try {
+      const extra = await getStockTagSupplement(missing)
+      Object.keys(extra).forEach((code) => {
+        if (!out[code]) out[code] = extra[code]
+      })
+    } catch (err) {
+      /* F10 补齐出错只影响这几只，主索引结果照常返回 */
+    }
+  }
+  return out
+}
+
 /**
  * 全市场实时涨幅榜（沪深 A 股，剔除 ST / 退市整理）。
  * 竞价阶段 f3 是集合竞价参考涨幅；盘中是实时涨幅。
@@ -1662,5 +1994,11 @@ module.exports = {
   getStockIndustryNames,
   getBoardMemberCodes,
   peekBoardMemberCodes,
+  getStockTags,
+  getStockTagIndex,
+  getStockTagSupplement,
+  normalizeStockCode,
+  parseStockTagRow,
+  parseF10CoreThemeRows,
   UT_QUOTE
 }

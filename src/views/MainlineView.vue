@@ -7,6 +7,7 @@ import DabanEntry from '../components/DabanEntry.vue'
 import AuctionBrief from '../components/AuctionBrief.vue'
 import SectorCard from '../components/SectorCard.vue'
 import MiniTrend from '../components/MiniTrend.vue'
+import StockTags from '../components/StockTags.vue'
 import { useCatalysts } from '../lib/catalysts'
 import { overnightSalient } from '../lib/highlight'
 
@@ -210,6 +211,7 @@ const rankedThemes = computed(() =>
                 <small>{{ item.prepScore != null ? '准备分' : '评分' }}</small>
               </div>
             </div>
+            <StockTags :code="item.code" compact :limit="4" />
             <div class="or-meta">
               <span class="chip" :class="item.acceptable ? 'chip--red' : 'chip--gold'">
                 {{ item.acceptable ? '强势推荐' : '预备 · 观察' }}
@@ -327,6 +329,7 @@ const rankedThemes = computed(() =>
                 <span v-if="!row.item.buyable" class="chip chip--warn">买不到</span>
               </div>
               <div class="ml-role-meta">{{ row.item.reason }}</div>
+              <StockTags :code="row.item.code" compact :limit="3" />
               <div v-if="row.item.risks && row.item.risks.length" class="ml-role-risk">
                 {{ row.item.risks[0] }}
               </div>
@@ -344,9 +347,11 @@ const rankedThemes = computed(() =>
           <span class="ml-watch-label">高度 / 秒板</span>
           <span v-for="x in mlLead.roles.space" :key="'s' + x.code" class="chip chip--dim">
             高度 {{ x.name }} {{ x.lbc }}板{{ x.oneWord ? ' · 一字' : '' }}{{ x.blowCount >= 3 ? ' · ' + x.blowCount + '炸' : '' }}
+            <StockTags :code="x.code" inline compact :limit="1" />
           </span>
           <span v-for="x in mlLead.roles.fastSeals" :key="'f' + x.code" class="chip chip--dim">
             秒板 {{ x.name }} · 封比 {{ x.sealRatio == null ? '--' : x.sealRatio }}%
+            <StockTags :code="x.code" inline compact :limit="1" />
           </span>
         </div>
 
@@ -404,6 +409,7 @@ const rankedThemes = computed(() =>
                   <span v-if="!row.item.buyable" class="chip chip--warn">买不到</span>
                 </div>
                 <div class="ml-role-meta">{{ row.item.reason }}</div>
+                <StockTags :code="row.item.code" compact :limit="3" />
               </div>
             </div>
             <p v-if="!roleRows(c).length" class="ml-empty">没有可参与核心，只有高度 / 秒板。</p>

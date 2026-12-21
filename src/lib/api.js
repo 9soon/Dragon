@@ -78,6 +78,14 @@ export function getSectorRadar({ t } = {}) {
   return request(`/api/sector-radar${t ? `?t=${encodeURIComponent(t)}` : ''}`, { timeout: 18000 })
 }
 
+/* 个股标签：所属概念（细分，东财 f103）+ 省份（东财 f102 地域板块）；批量查询，单次最多 300 个代码 */
+export function getStockTags(codes) {
+  if (!codes || !codes.length) return Promise.resolve({ ok: true, tags: {} })
+  return request(`/api/stock-tags?codes=${encodeURIComponent(codes.slice(0, 300).join(','))}`, {
+    timeout: 12000
+  })
+}
+
 /* 打板页四栏（竞价 / 即将涨停 / 风向标 / 涨停）；entry=1 只取首页入口摘要 */
 export function getDaban({ entry = false } = {}) {
   return request(`/api/daban${entry ? '?entry=1' : ''}`, { timeout: 20000 })

@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import BottomSheet from './BottomSheet.vue'
 import AlertRecommendations from './AlertRecommendations.vue'
 import MiniTrend from './MiniTrend.vue'
+import StockTags from './StockTags.vue'
 import { miniTrendState } from '../lib/minitrends'
 import { fmtNum, fmtPct, pctTone } from '../lib/format'
 import { openCatalyst, toast } from '../lib/ui'
@@ -286,6 +287,7 @@ function verify(item) {
           <p class="ac-tail-why">
             {{ t.sector }}<template v-if="t.reasons && t.reasons.length"> · {{ t.reasons[0] }}</template>
           </p>
+          <StockTags :code="t.code" />
           <p v-if="t.risks && t.risks.length" class="ac-tail-risk">! {{ t.risks[0] }}</p>
           <p class="ac-tail-plan">
             观察：{{ (t.plan && t.plan[0]) || '竞价不及预期直接放弃' }}
@@ -308,6 +310,7 @@ function verify(item) {
       >
         <div v-for="n in tailBoard.nearMiss" :key="n.code" class="ac-funnel-row">
           <b>{{ n.name }}</b>
+          <StockTags :code="n.code" compact :limit="2" />
           <span v-if="n.pct != null" class="mono">{{ n.pct > 0 ? '+' : '' }}{{ n.pct }}%</span>
           <span class="mono">预期分 {{ n.score }}</span>
           <em>{{ n.reason }}</em>
@@ -347,6 +350,7 @@ function verify(item) {
       >
         <div v-for="n in alertState.funnel.nearMiss" :key="n.code" class="ac-funnel-row">
           <b>{{ n.name }}</b>
+          <StockTags :code="n.code" compact :limit="2" />
           <span v-if="n.pct != null" class="mono">{{ n.pct > 0 ? '+' : '' }}{{ n.pct }}%</span>
           <span class="mono">预警分 {{ n.alertScore }}</span>
           <em>{{ n.reason }}</em>
@@ -381,6 +385,7 @@ function verify(item) {
       >
         <div v-for="n in savedDiag.funnel.nearMiss" :key="n.code" class="ac-funnel-row">
           <b>{{ n.name }}</b>
+          <StockTags :code="n.code" compact :limit="2" />
           <span v-if="n.pct != null" class="mono">{{ n.pct > 0 ? '+' : '' }}{{ n.pct }}%</span>
           <span class="mono">预警分 {{ n.alertScore }}</span>
           <em>{{ n.reason }}</em>
@@ -440,6 +445,7 @@ function verify(item) {
             <i v-if="item.lbc">· 昨 {{ item.lbc }} 板</i>
             <i v-if="item.nodeLabel">· {{ item.nodeLabel }}</i>
           </div>
+          <StockTags :code="item.code" compact :limit="3" />
         </div>
         <div class="ae-score">
           <b>{{ item.score }}</b>

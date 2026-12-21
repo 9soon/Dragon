@@ -4,6 +4,7 @@ import BottomSheet from './BottomSheet.vue'
 import ScoreRing from './ScoreRing.vue'
 import Sparkline from './Sparkline.vue'
 import LivePrice from './LivePrice.vue'
+import StockTags from './StockTags.vue'
 import { fmtCap, fmtMoney } from '../lib/format'
 import { sealState } from '../lib/seal'
 import { getTrend } from '../lib/api'
@@ -134,6 +135,7 @@ const subtitle = computed(() => {
             </span>
             <span>{{ pick.lbc > 0 ? `${pick.lbc} 板` : '趋势标的' }}</span>
           </div>
+          <StockTags :code="pick.code" :limit="8" />
           <div class="detail-price">
             <LivePrice :price="live.price" :pct="live.pct" :time="live.time" size="lg" />
           </div>

@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getSectorRadar } from '../lib/api'
 import { fmtMoney, fmtPct, fmtPrice, pctTone } from '../lib/format'
+import StockTags from './StockTags.vue'
 
 const props = defineProps({
   dashboard: { type: Object, required: true }
@@ -528,8 +529,11 @@ onBeforeUnmount(() => {
           </div>
           <div class="sr-lib-members">
             <span v-for="m in t.members" :key="m.code" class="sr-lib-mem">
-              <b>{{ m.name }}</b>
-              <em class="mono">{{ m.lbc }}板</em>
+              <span class="sr-lib-mem-top">
+                <b>{{ m.name }}</b>
+                <em class="mono">{{ m.lbc }}板</em>
+              </span>
+              <StockTags :code="m.code" compact :limit="2" />
             </span>
             <span v-if="membersRest(t)" class="sr-lib-rest">{{ membersRest(t) }}</span>
           </div>
@@ -1249,9 +1253,21 @@ onBeforeUnmount(() => {
 
 .sr-lib-mem {
   display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sr-lib-mem-top {
+  display: inline-flex;
   align-items: baseline;
   gap: 2px;
   white-space: nowrap;
+}
+
+.sr-lib-mem :deep(.stag) {
+  margin-top: 1px;
 }
 
 .sr-lib-mem b {

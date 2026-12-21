@@ -1,5 +1,6 @@
 <script setup>
 import { computed, ref } from 'vue'
+import StockTags from './StockTags.vue'
 import { catalystType, isCatalystValid, useCatalysts } from '../lib/catalysts'
 import { fmtMoney, fmtPct } from '../lib/format'
 
@@ -166,6 +167,7 @@ function manualOf(card) {
               :class="m.pct >= 0 ? 'is-up' : 'is-down'"
             >{{ fmtPct(m.pct, { digits: 1 }) }}</span>
             <span v-if="m.oneWord" class="pm-flag">一字</span>
+            <StockTags :code="m.code" compact :limit="3" />
           </span>
         </div>
 
@@ -390,6 +392,7 @@ function manualOf(card) {
 .pm-member {
   display: inline-flex;
   align-items: baseline;
+  flex-wrap: wrap;
   gap: 5px;
   padding: 4px 7px;
   border-radius: 7px;
@@ -398,6 +401,11 @@ function manualOf(card) {
   font-size: 10.5px;
   color: var(--muted);
   line-height: 1.3;
+  max-width: 100%;
+}
+
+.pm-member :deep(.stag) {
+  flex-basis: 100%;
 }
 
 .pm-member b {

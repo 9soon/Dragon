@@ -1,5 +1,6 @@
 <script setup>
 import { computed, ref } from 'vue'
+import StockTags from './StockTags.vue'
 import { fmtMoney, fmtPct, pctTone } from '../lib/format'
 
 const props = defineProps({
@@ -162,6 +163,7 @@ function tagClass(tag) {
                   <span v-if="s.sealRatio != null" class="aa-tag aa-tag--gold">封比 {{ s.sealRatio }}%</span>
                   <span v-for="t in s.tags" :key="t" class="aa-tag" :class="tagClass(t)">{{ t }}</span>
                 </div>
+                <StockTags :code="s.code" compact />
               </div>
               <p v-if="d.anomalyCount > d.stocks.length" class="aa-more">
                 还有 {{ d.anomalyCount - d.stocks.length }} 只异动未列出（只列前 {{ d.stocks.length }} 只）
@@ -190,6 +192,7 @@ function tagClass(tag) {
           <div class="aa-stock-sub">
             <span v-for="t in s.tags" :key="t" class="aa-tag" :class="tagClass(t)">{{ t }}</span>
           </div>
+          <StockTags :code="s.code" compact />
         </div>
         <p class="aa-loner-note">
           所在方向异动不足 {{ thresholds.minAnomalies || 2 }} 只，只记录不推荐；孤军走强不构成板块性机会。
