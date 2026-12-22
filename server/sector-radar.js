@@ -44,6 +44,10 @@ const CACHE_DIR = process.env.SECTOR_RADAR_DIR || path.join(__dirname, '..', '.c
 const STRENGTH_FORMULA =
   '强度 = 45%×涨幅分 + 30%×主力净占比分 + 25%×上涨家数占比（涨幅 -3%~+9%、主力净占比 -8%~+16%、上涨占比 0~100% 线性映射后加权 ×100），自算 0–100 整数，不是开盘啦「当前强度」'
 
+/* 题材榜「重要题材优先」排序刻度：强度看当下强弱，重要度把涨停家数、主力净额、成交体量一起纳入 */
+const IMPORTANCE_FORMULA =
+  '重要度 = 40%×强度分 + 25%×主力净额分 + 20%×区间成交分 + 15%×涨停家数分（强度 0–100 线性映射；主力净额 0~+40 亿、区间成交 0~+500 亿、题材涨停家数 0~10 家分别线性映射后截断到 0–1，负净额按 0 计；涨停家数取「涨停题材库」同一涨停池，未缓存成分按 0 计），自算 0–100 整数，只用于题材榜排序（重要题材优先），不是买点，也不是开盘啦任何字段'
+
 const RADAR_NOTE =
   '板块行情来自东方财富公开板块列表；「区间净额 / 区间成交」实时为今日开盘至最新累计（主力净额 / 成交额），回放为所选时刻累计值减当日首个记录点。不复刻开盘啦「累计挂单抢筹 / 板块上下级」。'
 
@@ -116,6 +120,16 @@ function toRadarRow(b) {
   }
 }
 
+/* 题材榜重要度 0–100 整数：40% 强度 + 25% 主力净额 + 20% 成交额 + 15% 涨停家数 */
+function importanceOf(row, limitUp) {
+  const src = row || {}
+  const strengthScore = clamp(num(src.strength, 0) / 100, 0, 1)
+  const flowScore = clamp(num(src.flow, 0) / 4e9, 0, 1)
+  const amountScore = clamp(num(src.amount, 0) / 5e10, 0, 1)
+  const limitScore = clamp(num(limitUp, 0) / 10, 0, 1)
+  return Math.round(100 * (0.4 * strengthScore + 0.25 * flowScore + 0.2 * amountScore + 0.15 * limitScore))
+}
+
 function compareRadarRows(a, b) {
   if (b.strength !== a.strength) return b.strength - a.strength
   const ap = num(a.pct, -999)
@@ -125,6 +139,18 @@ function compareRadarRows(a, b) {
   const bf = num(b.flow, -1e18)
   if (bf !== af) return bf - af
   return String(a.name).localeCompare(String(b.name), 'zh')
+}
+
+/* 题材榜：重要度 ↓ → 涨停家数 ↓ → 强度 ↓ → 涨幅 ↓ → 净额 ↓ → 名称（行业榜仍按强度，见 compareRadarRows）
+   涨停家数放在前面做同分区分：盘前资金字段为 0、强度又都一样时，涨停最多的题材仍排在前面 */
+function compareThemeRows(a, b) {
+  const ai = num(a.importance, -1)
+  const bi = num(b.importance, -1)
+  if (bi !== ai) return bi - ai
+  const al = num(a.limitUp, -1)
+  const bl = num(b.limitUp, -1)
+  if (bl !== al) return bl - al
+  return compareRadarRows(a, b)
 }
 
 /* 只保留 128 个二级行业（和个股 f100 行业名一一对应）；名单拿不到时退化为按名称去重并剔除三级行业 */
@@ -213,7 +239,8 @@ function inSampleWindow(now) {
   return (mins >= 570 && mins <= 690) || (mins >= 780 && mins <= 905)
 }
 
-/* 分钟级紧凑存储：flow / amount 存「万元」整数，回放换算回元；浮点误差远小于展示精度（万） */
+/* 分钟级紧凑存储：flow / amount 存「万元」整数，回放换算回元；浮点误差远小于展示精度（万）
+   第 9、10 位（下标 8、9）追加 importance / limitUp，只有题材行有；旧的 8 位采样仍可读（见 unpackReplayRow） */
 function packRows(rows) {
   return rows.map((r) => [
     r.code,
@@ -223,7 +250,9 @@ function packRows(rows) {
     r.amount == null ? null : Math.round(r.amount / 1e4),
     r.up == null ? null : r.up,
     r.down == null ? null : r.down,
-    r.strength
+    r.strength,
+    r.importance == null ? null : r.importance,
+    r.limitUp == null ? null : r.limitUp
   ])
 }
 
@@ -266,7 +295,7 @@ function recordSample(now, industryRows, themeRows) {
   return timelineOf(day, inWin)
 }
 
-function unpackReplayRow(arr, baseMap) {
+function unpackReplayRow(arr, baseMap, withImportance = false) {
   if (!Array.isArray(arr) || arr.length < 8) return null
   const code = arr[0]
   const name = arr[1]
@@ -279,7 +308,7 @@ function unpackReplayRow(arr, baseMap) {
   const b = baseMap.get(code)
   const flow = b && flowWan != null && b[0] != null ? (flowWan - b[0]) * 1e4 : null
   const amount = b && amtWan != null && b[1] != null ? (amtWan - b[1]) * 1e4 : null
-  return {
+  const row = {
     code,
     name,
     pct: pct == null ? null : round(pct, 2),
@@ -293,6 +322,15 @@ function unpackReplayRow(arr, baseMap) {
     leadPct: null,
     ts: null
   }
+  if (!withImportance) return row
+  /* 新采样直接读当时记录的重要度与涨停家数；旧的 8 位采样没有这两项，
+     按当时记录的强度 + 区间净额/成交临时折算（涨停家数未知按 null 展示、折算按 0），不拿收盘数据倒推 */
+  const hasStored = arr.length >= 10
+  const limitUp = hasStored && arr[9] != null ? num(arr[9], null) : null
+  const stored = hasStored && arr[8] != null ? num(arr[8], null) : null
+  row.limitUp = limitUp
+  row.importance = stored != null ? stored : importanceOf(row, limitUp)
+  return row
 }
 
 /* 只读回放当日已记录的某个时间点；没有记录直接报错，不补算 */
@@ -313,9 +351,9 @@ function readRadarReplay(t, { now = beijingNow() } = {}) {
     .filter(Boolean)
     .sort(compareRadarRows)
   const themeRows = sample.theme
-    .map((a) => unpackReplayRow(a, baseTheme))
+    .map((a) => unpackReplayRow(a, baseTheme, true))
     .filter(Boolean)
-    .sort(compareRadarRows)
+    .sort(compareThemeRows)
   const partialBaseline = base.t > '09:35'
   return {
     ok: true,
@@ -337,9 +375,10 @@ function readRadarReplay(t, { now = beijingNow() } = {}) {
     },
     timeline: timelineOf(day, inSampleWindow(beijingNow())),
     formula: STRENGTH_FORMULA,
+    importanceFormula: IMPORTANCE_FORMULA,
     note: partialBaseline
-      ? `当日首个记录点是 ${base.t}（此前服务器未在线），区间从 ${base.t} 起算，更早时段不事后补算；区间净额 / 区间成交 = ${target} 累计值 − ${base.t} 累计值，强度为 ${target} 当时记录值。`
-      : `区间净额 / 区间成交 = ${target} 累计值 − 当日首个记录点 ${base.t} 累计值（开盘后约 1 分钟，近似全天）；强度为 ${target} 当时记录值，不用收盘数据倒推。`
+      ? `当日首个记录点是 ${base.t}（此前服务器未在线），区间从 ${base.t} 起算，更早时段不事后补算；区间净额 / 区间成交 = ${target} 累计值 − ${base.t} 累计值，强度 / 重要度为 ${target} 当时记录值。`
+      : `区间净额 / 区间成交 = ${target} 累计值 − 当日首个记录点 ${base.t} 累计值（开盘后约 1 分钟，近似全天）；强度 / 重要度为 ${target} 当时记录值，不用收盘数据倒推。`
   }
 }
 
@@ -461,6 +500,7 @@ async function buildThemeLibrary({ concepts, today, todayZt }) {
     prevDateLabel: '',
     poolCount: 0,
     rows: [],
+    countByCode: {},
     progress: { cached: 0, total: thematic.length, pending: thematic.length },
     note: '涨停池暂不可用，题材库等待数据恢复。'
   }
@@ -483,9 +523,19 @@ async function buildThemeLibrary({ concepts, today, todayZt }) {
   if (rest.length) warmMissingMembers(rest)
 
   const allRows = buildThemeRows(thematic, poolByCode, prevCodes)
+  /* 全量题材的涨停家数（含 0 / 1 家，也含不上题材库榜的）：题材抢筹榜的「重要度」要按同一涨停池算，
+     未缓存成分的题材不写入（未知，前端显示 --，重要度涨停分按 0） */
+  const countByCode = {}
   let cachedCount = 0
   thematic.forEach((c) => {
-    if (peekBoardMemberCodes(c.code)) cachedCount++
+    const codes = peekBoardMemberCodes(c.code)
+    if (!codes) return
+    cachedCount++
+    let n = 0
+    for (let i = 0; i < codes.length; i++) {
+      if (poolByCode.has(codes[i])) n++
+    }
+    countByCode[c.code] = n
   })
   const missing = thematic.length - cachedCount
   const poolCount = primary.items.length
@@ -511,6 +561,7 @@ async function buildThemeLibrary({ concepts, today, todayZt }) {
     poolCount,
     rows: allRows.slice(0, THEME_LIB_CAP),
     total: allRows.length,
+    countByCode,
     progress: { cached: cachedCount, total: thematic.length, pending: missing },
     note
   }
@@ -541,9 +592,6 @@ async function buildSectorRadar({ dashboard = null, now = beijingNow(), record =
   const names =
     namesRes.status === 'fulfilled' && Array.isArray(namesRes.value) ? new Set(namesRes.value) : null
   const industryRows = filterIndustryBoards(indBoards, names)
-    .map(toRadarRow)
-    .sort(compareRadarRows)
-  const themeRows = filterThemeBoards(cnBoards)
     .map(toRadarRow)
     .sort(compareRadarRows)
 
@@ -582,6 +630,19 @@ async function buildSectorRadar({ dashboard = null, now = beijingNow(), record =
   })
 
   const themes = await buildThemeLibrary({ concepts: cnBoards, today: stamp, todayZt })
+
+  /* 题材行并入同一涨停池的涨停家数并算「重要度」，按重要题材优先排序（行业榜仍按强度，不变）；
+     成分未缓存的题材不编数：limitUp 留 null，重要度的涨停分按 0 */
+  const countByCode = themes.countByCode || {}
+  const themeRows = filterThemeBoards(cnBoards)
+    .map((b) => {
+      const row = toRadarRow(b)
+      const known = Object.prototype.hasOwnProperty.call(countByCode, b.code)
+      row.limitUp = known ? countByCode[b.code] : null
+      row.importance = importanceOf(row, row.limitUp)
+      return row
+    })
+    .sort(compareThemeRows)
 
   /* 东财板块列表的 f124 在收盘后会变成批量重算时间（如 15:39），不能当行情时间；
      非连续交易时段不写抓取时刻，直接写数据所处阶段，避免收盘后显示“17:14”让人误以为是盘中快照 */
@@ -625,6 +686,7 @@ async function buildSectorRadar({ dashboard = null, now = beijingNow(), record =
     themes,
     timeline,
     formula: STRENGTH_FORMULA,
+    importanceFormula: IMPORTANCE_FORMULA,
     note: RADAR_NOTE
   }
 }
@@ -636,10 +698,12 @@ function flushRadar() {
 
 module.exports = {
   strengthOf,
+  importanceOf,
   isThematicConcept,
   filterIndustryBoards,
   filterThemeBoards,
   compareRadarRows,
+  compareThemeRows,
   recordSample,
   timelineOf,
   readRadarReplay,
@@ -649,6 +713,7 @@ module.exports = {
   buildThemeLibrary,
   buildSectorRadar,
   STRENGTH_FORMULA,
+  IMPORTANCE_FORMULA,
   RADAR_NOTE,
   REPLAY_NOTE,
   inSampleWindow

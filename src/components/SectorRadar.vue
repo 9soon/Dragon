@@ -15,7 +15,8 @@ const data = ref(null)
 const error = ref('')
 const loading = ref(false)
 const tab = ref('theme')
-const sortKey = ref('strength')
+/* 每个榜记住自己的排序键：题材抢筹默认「重要度」（重要题材优先，字段名 importance），行业抢筹默认「强度」 */
+const sortKeys = ref({ theme: 'importance', industry: 'strength' })
 const expanded = ref(false)
 const themeExpanded = ref(false)
 const replayT = ref('')
@@ -54,6 +55,7 @@ const activeTabs = computed(() => {
 })
 const activeTab = computed(() => (activeTabs.value && activeTabs.value[tab.value]) || { count: 0, rows: [] })
 const rows = computed(() => activeTab.value.rows || [])
+const sortKey = computed(() => sortKeys.value[tab.value] || 'strength')
 
 /* 表头时间：实时=抓取时刻（午间 / 盘前 / 收盘用文字），回放=所选采样时刻 */
 const stamp = computed(() => {
@@ -61,23 +63,35 @@ const stamp = computed(() => {
   return (data.value && data.value.dataTime) || '--'
 })
 
-/* 表头 ▼ 即排序：三个数值列都按从强到弱排序，名次 = 排序后的位置 */
+/* 表头 ▼ 即排序：点哪列就按哪列从高到低，名次 = 排序后的位置。
+   题材榜默认「重要度」= 40% 强度 + 25% 主力净额 + 20% 区间成交 + 15% 涨停家数（与后端 compareThemeRows 同序：
+   重要度 → 涨停家数 → 强度 → 涨幅 → 净额 → 名称），行业榜不变：强度 → 涨幅 → 净额 → 名称 */
 const sortedRows = computed(() => {
   const list = rows.value.slice()
   const key = sortKey.value
+  const isTheme = tab.value === 'theme'
+  const val = (r, k) => (r[k] == null ? -Infinity : Number(r[k]))
   list.sort((a, b) => {
-    if (key === 'flow' || key === 'amount') {
-      const av = a[key] == null ? -Infinity : Number(a[key])
-      const bv = b[key] == null ? -Infinity : Number(b[key])
-      if (bv !== av) return bv - av
+    let d = val(b, key) - val(a, key)
+    if (d) return d
+    if (isTheme) {
+      if (key !== 'importance') {
+        d = val(b, 'importance') - val(a, 'importance')
+        if (d) return d
+      }
+      d = val(b, 'limitUp') - val(a, 'limitUp')
+      if (d) return d
     }
-    if (b.strength !== a.strength) return b.strength - a.strength
-    const bp = b.pct == null ? -999 : Number(b.pct)
-    const ap = a.pct == null ? -999 : Number(a.pct)
-    if (bp !== ap) return bp - ap
-    const bf = b.flow == null ? -1e18 : Number(b.flow)
-    const af = a.flow == null ? -1e18 : Number(a.flow)
-    if (bf !== af) return bf - af
+    if (key !== 'strength') {
+      d = val(b, 'strength') - val(a, 'strength')
+      if (d) return d
+    }
+    d = val(b, 'pct') - val(a, 'pct')
+    if (d) return d
+    if (key !== 'flow') {
+      d = val(b, 'flow') - val(a, 'flow')
+      if (d) return d
+    }
     return String(a.name).localeCompare(String(b.name), 'zh')
   })
   return list
@@ -86,6 +100,12 @@ const visibleRows = computed(() =>
   expanded.value ? sortedRows.value : sortedRows.value.slice(0, ROW_CAP)
 )
 const countText = computed(() => {
+  if (tab.value === 'library') {
+    const t = themes.value
+    if (!t) return ''
+    const n = t.total == null ? (t.rows ? t.rows.length : 0) : t.total
+    return n ? `${n} 个涨停题材` : ''
+  }
   const t = activeTab.value
   if (!t || !t.count) return ''
   return `${t.count} 个${tab.value === 'theme' ? '题材' : '行业'}`
@@ -115,6 +135,14 @@ const themesSub = computed(() => {
     t.prevDateLabel || '上一交易日'
   } 涨停池`
 })
+/* 题材抢筹榜「涨停 N」与涨停题材库同一涨停池；今日池未出数时退回最近交易日并明说 */
+const limitNote = computed(() => {
+  const t = themes.value
+  if (!t || !t.dateLabel) return ''
+  return `「涨停 N」= 该题材成分股 ∩ ${t.dateLabel} 涨停池（${
+    t.isToday ? '今日' : '今日涨停池未出数，暂用最近交易日'
+  }），与「涨停题材库」同一口径；成分未缓存的题材显示 --，重要度里涨停分按 0。`
+})
 
 const axisText = computed(() => {
   if (replayT.value) {
@@ -139,11 +167,13 @@ const axisIdleNote = computed(() => {
   return ''
 })
 const formulaText = computed(() => (data.value && data.value.formula) || '')
+const importanceFormulaText = computed(() => (data.value && data.value.importanceFormula) || '')
 const viewNote = computed(() => {
   if (replayT.value && replayData.value) return replayData.value.note
   return (data.value && data.value.note) || ''
 })
 const tableEmptyText = computed(() => {
+  if (tab.value === 'library') return ''
   if (replayT.value && !replayData.value) {
     return replayError.value ? `回放失败：${replayError.value}` : `正在读取 ${replayT.value} 的采样记录…`
   }
@@ -240,11 +270,13 @@ function onSlide(e) {
 }
 
 function setSort(key) {
-  sortKey.value = key
+  if (tab.value === 'library') return
+  sortKeys.value[tab.value] = key
   expanded.value = false
 }
 
 function switchTab(key) {
+  if (tab.value === key) return
   tab.value = key
   expanded.value = false
 }
@@ -296,10 +328,10 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="section sr-root">
-    <!-- ============ 板块抢筹榜 ============ -->
+    <!-- ============ 板块题材（题材抢筹 / 行业抢筹 / 涨停题材库 合成一个面板） ============ -->
     <section class="sr-board">
       <header class="section-head sr-head">
-        <span class="section-title">板块抢筹榜</span>
+        <span class="section-title">板块题材</span>
         <span class="chip chip--blue">观察层</span>
         <span v-if="isReplay" class="chip chip--gold sr-state">
           <i class="dot dot--gold"></i>回放 {{ replayT }}
@@ -310,7 +342,7 @@ onBeforeUnmount(() => {
         <span class="section-count sr-count">{{ countText }}</span>
       </header>
       <p class="section-note">
-        自算「强度」0–100（涨幅 45% + 主力净占比 30% + 上涨家数占比 25%），只看板块强弱与资金去向，不是买点，不改变严格三关与空仓结论；与开盘啦「当前强度 / 累计挂单抢筹」口径不同。
+        自算两个 0–100 刻度：<b>强度</b> = 45% 涨幅分 + 30% 主力净占比分 + 25% 上涨家数占比，看板块当下强弱；<b>重要度</b> = 40% 强度 + 25% 主力净额 + 20% 区间成交 + 15% 涨停家数，题材榜默认按它「重要题材优先」排序。都只看板块强弱与资金去向，不是买点，不改变严格三关与空仓结论；与开盘啦「当前强度 / 累计挂单抢筹」口径不同。
       </p>
 
       <div v-if="error && !data" class="panel panel-pad sr-msg">
@@ -362,95 +394,12 @@ onBeforeUnmount(() => {
         <div v-if="isReplay" class="sr-banner">
           <span class="chip chip--gold">回放 {{ replayT }}</span>
           <p v-if="replay">
-            榜单为 {{ replay.t }} 当时的记录值，区间 {{ replay.intervalLabel }}；上方四宫格摘要与下方题材库仍是实时最新。
+            题材抢筹 / 行业抢筹两个榜为 {{ replay.t }} 当时的记录值，区间 {{ replay.intervalLabel }}；上方四宫格摘要与「涨停题材库」页签仍是实时最新。
           </p>
           <p v-else>正在读取 {{ replayT }} 的采样记录…</p>
         </div>
 
-        <div class="sr-toolbar">
-          <div class="sr-tabs">
-            <button
-              class="sr-tab"
-              :class="{ 'is-active': tab === 'theme' }"
-              @click="switchTab('theme')"
-            >
-              题材
-            </button>
-            <button
-              class="sr-tab"
-              :class="{ 'is-active': tab === 'industry' }"
-              @click="switchTab('industry')"
-            >
-              行业
-            </button>
-          </div>
-          <span class="sr-hint">点表头排序 · ▼ 即当前排序</span>
-        </div>
-
-        <div class="panel sr-table">
-          <div class="sr-thead sr-grid">
-            <span class="sr-th-name">板块</span>
-            <button
-              class="sr-th-num sr-col-strength"
-              :class="{ 'is-active': sortKey === 'strength' }"
-              @click="setSort('strength')"
-            >
-              <span>强度 {{ sortMark('strength') }}</span>
-              <small class="mono">{{ stamp }}</small>
-            </button>
-            <button
-              class="sr-th-num"
-              :class="{ 'is-active': sortKey === 'flow' }"
-              @click="setSort('flow')"
-            >
-              区间净额 {{ sortMark('flow') }}
-            </button>
-            <button
-              class="sr-th-num"
-              :class="{ 'is-active': sortKey === 'amount' }"
-              @click="setSort('amount')"
-            >
-              区间成交 {{ sortMark('amount') }}
-            </button>
-          </div>
-
-          <div v-if="!visibleRows.length" class="sr-empty">
-            <b>{{ tableEmptyText }}</b>
-          </div>
-
-          <div
-            v-for="(r, i) in visibleRows"
-            :key="r.code"
-            class="sr-row"
-            :class="{ 'is-lead': i === 0 }"
-          >
-            <div class="sr-grid">
-              <div class="sr-name">
-                <span class="sr-rank mono">{{ i + 1 }}</span>
-                <div class="sr-name-text">
-                  <b>{{ r.name }}</b>
-                  <small class="mono">{{ r.code }}</small>
-                </div>
-              </div>
-              <div class="sr-cell sr-cell-strength">
-                <b class="mono">{{ r.strength }}</b>
-                <small class="mono" :class="pctTone(r.pct)">{{ fmtPct(r.pct) }}</small>
-              </div>
-              <div class="sr-cell">
-                <b class="mono" :class="flowTone(r.flow)">{{ fmtMoney(r.flow) }}</b>
-              </div>
-              <div class="sr-cell">
-                <b class="mono">{{ fmtMoney(r.amount, { sign: false }) }}</b>
-              </div>
-            </div>
-          </div>
-
-          <button v-if="sortedRows.length > ROW_CAP" class="sr-more" @click="expanded = !expanded">
-            {{ expanded ? '收起' : `展开全部 ${sortedRows.length} 个${tab === 'theme' ? '题材' : '行业'}` }}
-          </button>
-        </div>
-
-        <!-- 时间轴回放 -->
+        <!-- 时间轴回放：留在面板顶部，拖到哪个采样点，两个抢筹榜就回到哪个时刻 -->
         <div class="sr-axis" :class="{ 'is-replay': isReplay, 'is-scrub': canScrub }">
           <div class="sr-axis-top">
             <span class="sr-axis-label">时间轴回放</span>
@@ -483,63 +432,177 @@ onBeforeUnmount(() => {
           <p v-if="replayError && isReplay" class="sr-axis-err">{{ replayError }}</p>
         </div>
 
-        <p class="sr-foot">{{ formulaText }}。{{ viewNote }}</p>
-      </template>
-    </section>
-
-    <!-- ============ 题材库 ============ -->
-    <section v-if="themes" class="panel sr-lib">
-      <header class="sr-lib-head">
-        <span class="sr-lib-title">题材库</span>
-        <span class="chip chip--red">涨停题材</span>
-        <span v-if="themes.dateLabel" class="sr-lib-date mono">
-          {{ themes.dateLabel }} 涨停池 {{ themes.poolCount }} 家
-        </span>
-        <button
-          v-if="themes.rows.length > THEME_CAP"
-          class="sr-lib-more"
-          @click="themeExpanded = !themeExpanded"
-        >
-          {{ themeExpanded ? '收起' : `更多 ${themes.rows.length} ›` }}
-        </button>
-      </header>
-      <p class="sr-lib-sub">{{ themesSub }}</p>
-
-      <div v-if="!themes.rows.length" class="sr-lib-empty">
-        <b>暂无 ≥2 家涨停的题材</b>
-        <p>{{ themes.note }}</p>
-      </div>
-      <div v-else class="sr-lib-list">
-        <div
-          v-for="t in visibleThemes"
-          :key="t.code"
-          class="sr-lib-row"
-          :class="{ 'is-hot': t.heat === 'hot' }"
-        >
-          <div class="sr-lib-top">
-            <span class="sr-heat" :class="t.heat === 'hot' ? 'sr-heat--hot' : 'sr-heat--warm'">
-              {{ heatLabel(t) }}
-            </span>
-            <b class="sr-lib-name">{{ t.name }}</b>
-            <span class="sr-lib-pill mono">{{ t.count }}个涨停</span>
-            <span class="sr-lib-flex"></span>
-            <span v-if="t.tag" class="sr-lib-tag" :class="`sr-lib-tag--${t.tag.kind}`">
-              {{ t.tag.text }}
-            </span>
+        <div class="sr-toolbar">
+          <div class="sr-tabs">
+            <button
+              class="sr-tab"
+              :class="{ 'is-active': tab === 'theme' }"
+              @click="switchTab('theme')"
+            >
+              题材抢筹
+            </button>
+            <button
+              class="sr-tab"
+              :class="{ 'is-active': tab === 'industry' }"
+              @click="switchTab('industry')"
+            >
+              行业抢筹
+            </button>
+            <button
+              class="sr-tab"
+              :class="{ 'is-active': tab === 'library' }"
+              @click="switchTab('library')"
+            >
+              涨停题材库
+            </button>
           </div>
-          <div class="sr-lib-members">
-            <span v-for="m in t.members" :key="m.code" class="sr-lib-mem">
-              <span class="sr-lib-mem-top">
-                <b>{{ m.name }}</b>
-                <em class="mono">{{ m.lbc }}板</em>
-              </span>
-              <StockTags :code="m.code" compact :limit="2" />
-            </span>
-            <span v-if="membersRest(t)" class="sr-lib-rest">{{ membersRest(t) }}</span>
-          </div>
+          <span v-if="tab !== 'library'" class="sr-hint">点表头排序 · ▼ 即当前排序</span>
         </div>
-      </div>
-      <p class="sr-foot">{{ themes.note }}</p>
+
+        <!-- 题材抢筹（5 列：重要度 / 强度 / 净额 / 成交）与 行业抢筹（4 列：强度 / 净额 / 成交） -->
+        <template v-if="tab !== 'library'">
+          <div class="panel sr-table">
+            <div class="sr-thead sr-grid" :class="{ 'sr-grid--theme': tab === 'theme' }">
+              <span class="sr-th-name">板块</span>
+              <button
+                v-if="tab === 'theme'"
+                class="sr-th-num sr-th-important"
+                :class="{ 'is-active': sortKey === 'importance' }"
+                @click="setSort('importance')"
+              >
+                <span>重要度 {{ sortMark('importance') }}</span>
+                <small class="mono">{{ stamp }}</small>
+              </button>
+              <button
+                class="sr-th-num sr-col-strength"
+                :class="{ 'is-active': sortKey === 'strength' }"
+                @click="setSort('strength')"
+              >
+                <span>强度 {{ sortMark('strength') }}</span>
+                <small v-if="tab !== 'theme'" class="mono">{{ stamp }}</small>
+              </button>
+              <button
+                class="sr-th-num"
+                :class="{ 'is-active': sortKey === 'flow' }"
+                @click="setSort('flow')"
+              >
+                区间净额 {{ sortMark('flow') }}
+              </button>
+              <button
+                class="sr-th-num"
+                :class="{ 'is-active': sortKey === 'amount' }"
+                @click="setSort('amount')"
+              >
+                区间成交 {{ sortMark('amount') }}
+              </button>
+            </div>
+
+            <div v-if="!visibleRows.length" class="sr-empty">
+              <b>{{ tableEmptyText }}</b>
+            </div>
+
+            <div
+              v-for="(r, i) in visibleRows"
+              :key="r.code"
+              class="sr-row"
+              :class="{ 'is-lead': i === 0 }"
+            >
+              <div class="sr-grid" :class="{ 'sr-grid--theme': tab === 'theme' }">
+                <div class="sr-name">
+                  <span class="sr-rank mono">{{ i + 1 }}</span>
+                  <div class="sr-name-text">
+                    <b>{{ r.name }}</b>
+                    <small class="mono">{{ r.code }}</small>
+                  </div>
+                </div>
+                <div v-if="tab === 'theme'" class="sr-cell sr-cell-important">
+                  <b class="mono">{{ r.importance == null ? '--' : r.importance }}</b>
+                  <small class="mono" :class="r.limitUp ? 'sr-limit-up' : 'sr-limit-none'">
+                    {{ r.limitUp == null ? '涨停 --' : `涨停 ${r.limitUp}` }}
+                  </small>
+                </div>
+                <div class="sr-cell sr-cell-strength">
+                  <b class="mono">{{ r.strength }}</b>
+                  <small class="mono" :class="pctTone(r.pct)">{{ fmtPct(r.pct) }}</small>
+                </div>
+                <div class="sr-cell">
+                  <b class="mono" :class="flowTone(r.flow)">{{ fmtMoney(r.flow) }}</b>
+                </div>
+                <div class="sr-cell">
+                  <b class="mono">{{ fmtMoney(r.amount, { sign: false }) }}</b>
+                </div>
+              </div>
+            </div>
+
+            <button v-if="sortedRows.length > ROW_CAP" class="sr-more" @click="expanded = !expanded">
+              {{ expanded ? '收起' : `展开全部 ${sortedRows.length} 个${tab === 'theme' ? '题材' : '行业'}` }}
+            </button>
+          </div>
+
+          <p v-if="tab === 'theme' && limitNote" class="sr-subnote">{{ limitNote }}</p>
+          <p class="sr-foot">{{ formulaText }}。{{ viewNote }}</p>
+          <p v-if="tab === 'theme' && importanceFormulaText" class="sr-foot">{{ importanceFormulaText }}。</p>
+        </template>
+
+        <!-- 涨停题材库：原先单独的「题材库」模块并入这里，不再是第二个面板 -->
+        <template v-else>
+          <div v-if="themes" class="panel sr-lib">
+            <div class="sr-lib-head">
+              <span class="chip chip--red">涨停题材</span>
+              <span v-if="themes.dateLabel" class="sr-lib-date mono">
+                {{ themes.dateLabel }} 涨停池 {{ themes.poolCount }} 家
+              </span>
+              <button
+                v-if="themes.rows.length > THEME_CAP"
+                class="sr-lib-more"
+                @click="themeExpanded = !themeExpanded"
+              >
+                {{ themeExpanded ? '收起' : `更多 ${themes.rows.length} ›` }}
+              </button>
+            </div>
+            <p class="sr-lib-sub">{{ themesSub }}</p>
+
+            <div v-if="!themes.rows.length" class="sr-lib-empty">
+              <b>暂无 ≥2 家涨停的题材</b>
+              <p>{{ themes.note }}</p>
+            </div>
+            <div v-else class="sr-lib-list">
+              <div
+                v-for="t in visibleThemes"
+                :key="t.code"
+                class="sr-lib-row"
+                :class="{ 'is-hot': t.heat === 'hot' }"
+              >
+                <div class="sr-lib-top">
+                  <span class="sr-heat" :class="t.heat === 'hot' ? 'sr-heat--hot' : 'sr-heat--warm'">
+                    {{ heatLabel(t) }}
+                  </span>
+                  <b class="sr-lib-name">{{ t.name }}</b>
+                  <span class="sr-lib-pill mono">{{ t.count }}个涨停</span>
+                  <span class="sr-lib-flex"></span>
+                  <span v-if="t.tag" class="sr-lib-tag" :class="`sr-lib-tag--${t.tag.kind}`">
+                    {{ t.tag.text }}
+                  </span>
+                </div>
+                <div class="sr-lib-members">
+                  <span v-for="m in t.members" :key="m.code" class="sr-lib-mem">
+                    <span class="sr-lib-mem-top">
+                      <b>{{ m.name }}</b>
+                      <em class="mono">{{ m.lbc }}板</em>
+                    </span>
+                    <StockTags :code="m.code" compact :limit="2" />
+                  </span>
+                  <span v-if="membersRest(t)" class="sr-lib-rest">{{ membersRest(t) }}</span>
+                </div>
+              </div>
+            </div>
+            <p class="sr-foot">{{ themes.note }}</p>
+          </div>
+          <div v-else class="panel sr-empty">
+            <b>涨停题材库暂不可用</b>
+          </div>
+        </template>
+      </template>
     </section>
   </div>
 </template>
@@ -547,6 +610,12 @@ onBeforeUnmount(() => {
 <style scoped>
 .sr-root {
   gap: 12px;
+}
+
+.sr-board {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
 }
 
 .sr-head {
@@ -560,6 +629,11 @@ onBeforeUnmount(() => {
 
 .sr-count {
   margin-left: auto;
+}
+
+.section-note b {
+  color: var(--text-soft);
+  font-weight: 600;
 }
 
 /* ---------- summary tiles ---------- */
@@ -646,7 +720,8 @@ onBeforeUnmount(() => {
 .sr-toolbar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   padding: 0 1px;
 }
 
@@ -660,13 +735,14 @@ onBeforeUnmount(() => {
 }
 
 .sr-tab {
-  min-width: 62px;
+  min-width: 0;
   height: 30px;
-  padding: 0 14px;
+  padding: 0 11px;
   border-radius: 8px;
   font-size: 13.5px;
   font-weight: 600;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
   color: var(--muted);
   transition: 0.18s ease;
 }
@@ -697,6 +773,12 @@ onBeforeUnmount(() => {
   column-gap: 4px;
   align-items: center;
   padding: 0 8px;
+}
+
+/* 题材抢筹多一列「重要度」：板块 | 重要度（含涨停家数）| 强度 | 区间净额 | 区间成交
+   重要度列要容下「涨停 23」，净额 / 成交两列留足 4 位数亿（如 2600.00亿）的位置 */
+.sr-grid--theme {
+  grid-template-columns: minmax(0, 1fr) 42px 40px 72px 72px;
 }
 
 .sr-thead {
@@ -750,6 +832,15 @@ onBeforeUnmount(() => {
 
 .sr-th-num.sr-col-strength.is-active {
   background: rgba(102, 169, 255, 0.1);
+}
+
+.sr-th-num.sr-th-important {
+  padding: 4px 0 3px;
+  border-radius: 7px;
+}
+
+.sr-th-num.sr-th-important.is-active {
+  background: rgba(243, 199, 119, 0.12);
 }
 
 .sr-row {
@@ -848,6 +939,27 @@ onBeforeUnmount(() => {
 .sr-cell-strength b {
   font-size: 15px;
   color: #bcd6ff;
+}
+
+.sr-cell-important b {
+  font-size: 15px;
+  color: #ffd9a0;
+}
+
+.sr-limit-up {
+  color: #ff9aa2;
+  font-weight: 600;
+}
+
+.sr-limit-none {
+  color: var(--dim);
+}
+
+.sr-subnote {
+  margin: -2px 2px 0;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--muted);
 }
 
 .sr-more {
@@ -1062,7 +1174,7 @@ onBeforeUnmount(() => {
   font-size: 12.5px;
 }
 
-/* ---------- 题材库 ---------- */
+/* ---------- 涨停题材库（并入板块题材面板的第三个页签） ---------- */
 
 .sr-lib {
   padding: 12px 13px 11px;
@@ -1078,26 +1190,6 @@ onBeforeUnmount(() => {
   gap: 5px 7px;
 }
 
-.sr-lib-title {
-  font-size: 16px;
-  font-weight: 650;
-  letter-spacing: 0.04em;
-  color: var(--text);
-  line-height: 1.3;
-}
-
-.sr-lib-title::before {
-  content: "";
-  display: inline-block;
-  width: 3px;
-  height: 12px;
-  margin-right: 7px;
-  border-radius: 2px;
-  background: linear-gradient(180deg, var(--gold), rgba(243, 199, 119, 0.15));
-  vertical-align: -1px;
-  box-shadow: 0 0 10px rgba(243, 199, 119, 0.35);
-}
-
 .sr-lib-date {
   font-size: 10.5px;
   color: var(--dim);
@@ -1105,10 +1197,15 @@ onBeforeUnmount(() => {
 }
 
 .sr-lib-more {
+  margin-left: auto;
   font-size: 12px;
   color: var(--muted);
   padding: 2px 2px 2px 6px;
   white-space: nowrap;
+}
+
+.sr-lib-head .sr-lib-date + .sr-lib-more {
+  margin-left: 0;
 }
 
 .sr-lib-more:hover {
@@ -1310,6 +1407,16 @@ onBeforeUnmount(() => {
     padding: 0 7px;
   }
 
+  .sr-grid--theme {
+    grid-template-columns: minmax(0, 1fr) 40px 36px 68px 68px;
+    padding: 0 7px;
+  }
+
+  .sr-tab {
+    padding: 0 9px;
+    font-size: 13px;
+  }
+
   .sr-name-text b {
     font-size: 13px;
   }
@@ -1318,7 +1425,8 @@ onBeforeUnmount(() => {
     font-size: 13px;
   }
 
-  .sr-cell-strength b {
+  .sr-cell-strength b,
+  .sr-cell-important b {
     font-size: 14px;
   }
 
