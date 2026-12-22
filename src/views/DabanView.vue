@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { getDaban } from '../lib/api'
-import { fmtMoney, fmtPct, fmtPrice, pctTone } from '../lib/format'
+import { fmtCap, fmtMoney, fmtPct, fmtPrice, pctTone } from '../lib/format'
 import { msToNextPhaseBoundary } from '../lib/market-clock'
 import StockTags from '../components/StockTags.vue'
 
@@ -196,6 +196,8 @@ const viewRows = computed(() => {
   const k = activeKey.value
   const list = rows.value
   const zb = k === 'soon' && !!(cur.value && cur.value.state === 'result')
+  const auctionTrial = k === 'auction' && !!(cur.value && cur.value.trial)
+  const auctionSnap = k === 'auction' && !!(cur.value && cur.value.state === 'snapshot')
   const top = Math.max(
     1,
     ...list.map((r) => (k === 'limitUp' ? r.sealFund || 0 : k === 'auction' ? r.fund || 0 : 0))
@@ -217,20 +219,34 @@ const viewRows = computed(() => {
     }
 
     if (k === 'auction') {
+      /* 主数字 = 当前竞价封单；下方小字 = 当日最大竞价封单（9:20 锁单后累计）。
+         试撮期（9:15–9:20）不计最大，明说 9:20 起计；回放旧快照没记最大就显示 --，不补算 */
+      const maxFund = r.maxFund != null && Number.isFinite(Number(r.maxFund)) ? Number(r.maxFund) : null
+      const maxSub =
+        maxFund != null
+          ? `最大 ${fmtMoney(maxFund, { sign: false })}`
+          : auctionTrial
+            ? '9:20 起计最大'
+            : auctionSnap
+              ? '最大 --'
+              : r.ratio != null
+                ? `封比 ${r.ratio}%`
+                : '竞价封单'
       base.m1 = {
         text: fmtMoney(r.fund, { sign: false }),
-        sub: r.prevMax
-          ? `昨最大 ${fmtMoney(r.prevMax, { sign: false })}`
-          : r.ratio != null
-            ? `封比 ${r.ratio}%`
-            : '竞价封单',
+        sub: maxSub,
         tone: 'is-gold'
       }
       base.bar = top > 0 && r.fund > 0 ? Math.max(4, Math.round((r.fund / top) * 100)) : 0
       base.m2 = { text: fmtPct(r.pct), sub: turnoverSub(r.turnover), tone: pctTone(r.pct) }
       base.m3 = { text: r.sector || '--', tone: '', kind: 'sector' }
       base.meta = [
+        { t: `竞价额 ${fmtMoney(r.amount, { sign: false })}` },
+        { t: `总市值 ${fmtCap(r.totalCap)}` },
         { t: `封比 ${r.ratio == null ? '--' : `${r.ratio}%`}` },
+        ...(r.prevMax != null && Number(r.prevMax) > 0
+          ? [{ t: `昨最大 ${fmtMoney(r.prevMax, { sign: false })}` }]
+          : []),
         { t: `涨停价 ${fmtPrice(r.limitUp)}` },
         { t: `买一 ${lotsText(r.bid1Vol)}` }
       ]

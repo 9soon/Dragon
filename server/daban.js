@@ -17,14 +17,20 @@
  *            现价、晋级（今日涨停池）/ 炸板（今日炸板池）/ 断板。
  *   涨停     东财涨停池：封单额、封比、连板、首封、炸板次数、成交额、换手、板块；含双创 / 北交仅作统计。
  *
+ * 竞价额：腾讯行情 amount，9:15–9:25 是虚拟撮合额，9:25–9:30 定稿为集合竞价成交额（9:30 后会变成当日累计，不取）。
+ * 总市值：腾讯行情 totalCap。
+ * 最大封单：9:20 锁单后到 9:25 定稿之间每次构建（页面轮询 / 定时采样约 1 秒一次）观测到的当日最大竞价封单；
+ *         9:15–9:20 试撮可撤单不计，9:25 定稿同步前也不计；每次构建用全部封板股累计（不只榜内前 40），
+ *         进程重启从当日快照 max 恢复；昨最大 = 上一交易日同口径记录；没有记录就留空，不事后补算。
  * 换手率：涨停 / 炸板来自东财池字段；竞价 / 风向标来自腾讯行情 turnover（成交量 / 流通股本）；
  *         竞价阶段成交量是虚拟撮合量，9:25 定稿后才是竞价换手；拿不到就留空，不补算。
  * 刷新：竞价 / 9:25 定稿同步期前端约 1 秒轮询，/api/daban 共享缓存压到 500ms，实时行情缓存最多 500ms 旧；
- *       采样（recordDabanTick）每 3 秒一次并复用同一份构建结果，9:25 定稿快照在同步后第一时间写入。
+ *       采样（recordDabanTick）约 1 秒一次并复用同一份构建结果，9:25 定稿快照在同步后第一时间写入。
  * 落盘：.cache/daban/YYYYMMDD.json
  *   { date, updatedAt, samples, max: { code: fund }, final: { capturedAt, hhmm, rows, vane } }
- *   max 记录 9:20–9:25 锁单期到 9:25 定稿之间采样到的最大竞价封单，供下一交易日「昨最大」使用。
- *   final.rows 含 turnover（9:25 竞价换手），final.vane 含 turnover。
+ *   max 记录 9:20–9:25 锁单期到 9:25 定稿之间观测到的最大竞价封单，供当日「最大」与下一交易日「昨最大」使用。
+ *   final.rows 含 turnover（9:25 竞价换手）、amount（竞价成交额）、totalCap（总市值）、maxFund（当日最大竞价封单），
+ *   final.vane 含 turnover；旧快照缺 amount / totalCap / maxFund 时留空显示 --，不事后补算。
  */
 
 const fs = require('fs')
@@ -136,6 +142,12 @@ function auctionRowsFromQuotes({ quotes, metaByCode, today, prevMaxByCode, onlyP
     if (q.bid1 == null || q.limitUp == null || Math.abs(Number(q.bid1) - Number(q.limitUp)) >= 0.005) continue
     const meta = (metaByCode && metaByCode.get(q.code)) || {}
     const floatCap = Number(q.floatCap) > 0 ? Number(q.floatCap) : null
+    /* 竞价额：竞价阶段是虚拟撮合额，9:25 定稿（auction-final）才是集合竞价成交额；缺失留空不补算 */
+    const amount =
+      q.amount != null && Number.isFinite(Number(q.amount)) && Number(q.amount) >= 0
+        ? Math.round(Number(q.amount))
+        : null
+    const totalCap = Number(q.totalCap) > 0 ? Math.round(Number(q.totalCap)) : null
     rows.push({
       code: q.code,
       secid: q.secid || secidOf(q.code),
@@ -147,6 +159,8 @@ function auctionRowsFromQuotes({ quotes, metaByCode, today, prevMaxByCode, onlyP
       limitUp: q.limitUp != null ? round(Number(q.limitUp), 2) : null,
       bid1Vol: q.bid1Vol != null ? Math.round(Number(q.bid1Vol)) : null,
       floatCap,
+      totalCap,
+      amount,
       turnover: q.turnover != null && Number.isFinite(Number(q.turnover)) ? round(Number(q.turnover), 2) : null,
       lbc: Number(meta.lbc) || 0,
       lbcBase: meta.lbcBase || '',
@@ -158,6 +172,17 @@ function auctionRowsFromQuotes({ quotes, metaByCode, today, prevMaxByCode, onlyP
   }
   rows.sort((a, b) => b.fund - a.fund || (b.pct || 0) - (a.pct || 0))
   return rows
+}
+
+/**
+ * 给竞价行挂上「当日最大竞价封单」：maxMap 为空（9:15–9:20 试撮期 / 未进入锁单期）时留空，
+ * 否则取 当日已记录最大 与 当前封单 的较大值（最大一定 ≥ 当前值）。
+ */
+function attachMaxFund(rows, maxMap) {
+  return (rows || []).map((r) => ({
+    ...r,
+    maxFund: maxMap ? Math.max(Number(maxMap[r.code]) || 0, Number(r.fund) || 0) : null
+  }))
 }
 
 /** 即将涨停：尚未封板、现价距涨停 ≤2% 的主板个股（剔除 ST / 双创 / 北交） */
@@ -458,6 +483,38 @@ function writeSnapshot(date, data) {
   fs.renameSync(tmp, file)
 }
 
+/* ---------------- 当日最大竞价封单（9:20 锁单后累计） ---------------- */
+
+/* 进程内累计：每次 buildDaban（页面轮询 / 定时采样，约 1 秒一次）把 9:20 后全部封板股的竞价封单并进来，
+   进程重启时从当日快照 max 恢复，跨日自动清零；只记观测到的值，不补算、不推断 */
+const liveMax = { date: '', map: {} }
+
+function todayMaxMap(date) {
+  if (liveMax.date !== date) {
+    liveMax.date = date
+    liveMax.map = {}
+    const snap = readSnapshot(date)
+    const prev = snap && snap.max && typeof snap.max === 'object' ? snap.max : null
+    if (prev) {
+      for (const code of Object.keys(prev)) {
+        const v = Number(prev[code])
+        if (v > 0) liveMax.map[code] = v
+      }
+    }
+  }
+  return liveMax.map
+}
+
+function bumpLiveMax(date, rows) {
+  const map = todayMaxMap(date)
+  for (const r of rows || []) {
+    if (!r || !r.code) continue
+    const v = Number(r.fund) > 0 ? Number(r.fund) : 0
+    if (v > 0 && !(map[r.code] >= v)) map[r.code] = v
+  }
+  return map
+}
+
 /* ---------------- 行情抓取 ---------------- */
 
 async function fetchQuotesChunked(secids, maxAge) {
@@ -629,16 +686,21 @@ async function buildDaban({ dashboard, now = beijingNow() } = {}) {
   const prevMaxByCode = (histSnap && histSnap.max) || null
   let auctionTab
   if (key === 'auction' || key === 'waiting') {
+    const trial = key === 'auction' && market.mins < 9 * 60 + 20
     const liveRows = auctionRowsFromQuotes({ quotes, metaByCode, today: cursor, prevMaxByCode })
     const synced =
       key === 'auction'
         ? true
         : quotes.some((q) => q && q.quoteDate === cursor && q.quotePhase === 'auction-final')
-    const trial = key === 'auction' && market.mins < 9 * 60 + 20
     const finalRows = key === 'waiting' && synced
       ? auctionRowsFromQuotes({ quotes, metaByCode, today: cursor, prevMaxByCode, onlyPhase: 'auction-final' })
       : null
-    const rows = (finalRows || liveRows).slice(0, AUCTION_ROW_CAP)
+    /* 当日最大竞价封单：9:20 锁单后到 9:25 定稿，每次构建都把全部封板股（不只榜内前 40）并进累计；
+       9:15–9:20 试撮可撤单不计，9:25 定稿同步前也不计（maxMap 为空 → maxFund 留空） */
+    const trackedRows = finalRows || liveRows
+    const maxMap =
+      (key === 'auction' && !trial) || (key === 'waiting' && synced) ? bumpLiveMax(cursor, trackedRows) : null
+    const rows = attachMaxFund(trackedRows.slice(0, AUCTION_ROW_CAP), maxMap)
     auctionTab = {
       key: 'auction',
       label: '竞价',
@@ -659,14 +721,15 @@ async function buildDaban({ dashboard, now = beijingNow() } = {}) {
       note:
         key === 'waiting'
           ? synced
-            ? '9:25 定稿后的未成交买一队列（涨停价 × 买一量），正在写入今日 9:25 定稿快照。'
+            ? '9:25 定稿后的未成交买一队列（涨停价 × 买一量），正在写入今日 9:25 定稿快照（含最大 / 竞价额 / 总市值）。'
             : '9:25 已到，腾讯行情还在同步定稿价；同步完成前不写定稿快照，也不把 9:24 的虚拟队列当定稿。'
           : trial
-            ? '9:15–9:20 的买一是虚拟撮合队列，挂单可撤可加，不是真封单；9:20 锁单、9:25 定稿后才算数。'
-            : '9:20–9:25 不可撤单，但 9:25 才定稿：当前是竞价虚拟封单（涨停价 × 买一量），9:25 定稿后写入快照。',
+            ? '9:15–9:20 的买一是虚拟撮合队列，挂单可撤可加，不是真封单；「最大」9:20 锁单后才开始累计，9:25 定稿后才算数。'
+            : '9:20–9:25 不可撤单，但 9:25 才定稿：当前是竞价虚拟封单（涨停价 × 买一量），「最大」从 9:20 起逐次刷新累计，9:25 定稿后写入快照。',
       foot:
-        '竞价封单 = 涨停价 × 买一量，只统计买一贴在涨停价的个股；样本 = 昨日涨停池 + 今日涨停池 + 主线候选 + 全市场涨幅前 100（剔除 ST / 双创 20cm / 北交所）。' +
-        '换手 = 腾讯行情换手率（成交量 / 流通股本），竞价阶段成交量是虚拟撮合量，9:25 定稿后才是竞价换手。' +
+        '竞价封单 = 涨停价 × 买一量，只统计买一贴在涨停价的个股；样本 = 昨日涨停池 + 今日涨停池 + 主线候选 + 全市场涨幅前 100（剔除 ST / 双创 20cm / 北交所），最多 40 只。' +
+        '最大 = 9:20 锁单后到 9:25 定稿之间每次刷新（约 1 秒）观测到的当日最大竞价封单，9:15–9:20 试撮期不计。' +
+        '竞价额 = 腾讯行情竞价撮合额（9:25 定稿后为集合竞价成交额），总市值 = 腾讯行情总市值；换手 = 腾讯行情换手率（成交量 / 流通股本），竞价阶段成交量是虚拟撮合量，9:25 定稿后才是竞价换手。' +
         '公开行情拿不到开盘啦「涨停委买额」里未在涨停价成交的那部分涨停价委托，本栏不冒充那个数；封单厚不等于买得到。',
       rows
     }
@@ -674,12 +737,24 @@ async function buildDaban({ dashboard, now = beijingNow() } = {}) {
     const snap = readSnapshot(auctionDate)
     const final = snap && snap.final
     if (final && Array.isArray(final.rows) && final.rows.length) {
+      const snapMax = snap && snap.max && typeof snap.max === 'object' ? snap.max : {}
       const rows = final.rows
-        .map((r) => ({
-          ...r,
-          lbcLabel: lbcLabelOf(r.lbc, r.lbcBase),
-          prevMax: prevMaxByCode && prevMaxByCode[r.code] > 0 ? prevMaxByCode[r.code] : null
-        }))
+        .map((r) => {
+          /* 回放只用快照真实记下的值：最大 = final.maxFund / 当日 max（取大者），旧快照没记就留空显示 --；
+             竞价额 / 总市值旧快照没存也留空，不事后补算 */
+          const storedMax = Number(r.maxFund) > 0 ? Number(r.maxFund) : 0
+          const recordedMax = Number(snapMax[r.code]) > 0 ? Number(snapMax[r.code]) : 0
+          const maxFund =
+            storedMax > 0 || recordedMax > 0 ? Math.max(storedMax, recordedMax, Number(r.fund) || 0) : null
+          return {
+            ...r,
+            amount: r.amount != null && Number.isFinite(Number(r.amount)) ? Number(r.amount) : null,
+            totalCap: Number(r.totalCap) > 0 ? Number(r.totalCap) : null,
+            maxFund,
+            lbcLabel: lbcLabelOf(r.lbc, r.lbcBase),
+            prevMax: prevMaxByCode && prevMaxByCode[r.code] > 0 ? prevMaxByCode[r.code] : null
+          }
+        })
         .sort((a, b) => (Number(b.fund) || 0) - (Number(a.fund) || 0))
         .slice(0, AUCTION_ROW_CAP)
       const sameDay = auctionDate === today
@@ -697,7 +772,8 @@ async function buildDaban({ dashboard, now = beijingNow() } = {}) {
           ? '盘中 / 盘后只回放今日 9:25 定稿快照，不用收盘买一冒充竞价封单；定稿后封单变化看「涨停」栏。'
           : '竞价还没开始：回放上一交易日 9:25 定稿快照；今日 9:15–9:25 实时统计，9:25 定稿后存档。',
         foot:
-          '竞价封单 = 涨停价 × 买一量，只统计买一贴在涨停价的个股。昨最大 = 上一交易日 9:20–9:25 锁单期到定稿之间采样到的最大竞价封单（约 3 秒一次），没有采样记录就留空。' +
+          '竞价封单 = 涨停价 × 买一量，只统计买一贴在涨停价的个股。最大 = 9:20 锁单后到 9:25 定稿之间每次刷新（约 1 秒）观测到的当日最大竞价封单，回放只用当日快照 max 里记下的值；昨最大 = 上一交易日同口径的记录，没有采样记录就留空。' +
+          '竞价额 = 9:25 集合竞价成交额，总市值 = 腾讯行情总市值；旧快照没存这两个字段就显示 --，不事后补算。' +
           '换手 = 腾讯行情换手率；9:25 定稿快照里没存换手（早于换手字段上线）就留空，不事后补算。' +
           '公开行情拿不到开盘啦「涨停委买额」里未在涨停价成交的那部分涨停价委托，本栏不冒充那个数；快照缺失不事后补算；封单厚不等于买得到。',
         rows
@@ -722,6 +798,7 @@ async function buildDaban({ dashboard, now = beijingNow() } = {}) {
               : '当日 9:25 定稿的竞价封单没有记录（功能上线前或服务在 9:15–9:30 未运行），不事后补算；下一交易日 9:15 起实时统计，9:25 定稿后自动存档。盘后不用收盘买一冒充竞价封单。',
         foot:
           '竞价封单 = 涨停价 × 买一量，只统计买一贴在涨停价的个股；9:15–9:25 是虚拟撮合队列（9:20 前可撤单），9:25 定稿后才算数。' +
+          '最大 = 9:20 锁单后到 9:25 定稿之间每次刷新（约 1 秒）观测到的当日最大竞价封单；竞价额 = 9:25 集合竞价成交额；总市值 = 腾讯行情总市值。' +
           '换手 = 腾讯行情换手率（成交量 / 流通股本），竞价阶段成交量是虚拟撮合量，9:25 定稿后才是竞价换手。' +
           '公开行情拿不到开盘啦「涨停委买额」里未在涨停价成交的那部分涨停价委托，本栏不冒充那个数；封单厚不等于买得到。',
         rows: []
@@ -976,15 +1053,28 @@ async function recordDabanTick({ dashboard, now, data } = {}) {
   const bumpMax = (rows) => {
     if (!snap.max || typeof snap.max !== 'object') snap.max = {}
     for (const r of rows || []) {
-      if (!r || !r.code || !(Number(r.fund) > 0)) continue
-      if (!(snap.max[r.code] > 0) || Number(r.fund) > snap.max[r.code]) snap.max[r.code] = Number(r.fund)
+      if (!r || !r.code) continue
+      const v = Math.max(Number(r.fund) || 0, Number(r.maxFund) || 0)
+      if (!(v > 0)) continue
+      if (!(snap.max[r.code] > 0) || v > snap.max[r.code]) snap.max[r.code] = v
+    }
+  }
+  /* 构建时累计的当日最大（含榜外个股）一并落盘；liveMax 只在 buildDaban 里累计，日期必须对得上 */
+  const mergeLiveMax = () => {
+    if (liveMax.date !== today) return
+    if (!snap.max || typeof snap.max !== 'object') snap.max = {}
+    for (const code of Object.keys(liveMax.map)) {
+      const v = Number(liveMax.map[code])
+      if (v > 0 && !(snap.max[code] >= v)) snap.max[code] = v
     }
   }
   if (market.key === 'auction' && hms >= 92000) {
     bumpMax(tabA.rows)
+    mergeLiveMax()
   }
   if (market.key === 'waiting' && tabA.synced) {
     bumpMax(tabA.rows)
+    mergeLiveMax()
     const hasFinalRows = !!(snap.final && Array.isArray(snap.final.rows) && snap.final.rows.length > 0)
     if (!hasFinalRows) {
       snap.final = {
@@ -1002,6 +1092,9 @@ async function recordDabanTick({ dashboard, now, data } = {}) {
           bid1Vol: r.bid1Vol,
           floatCap: r.floatCap,
           turnover: r.turnover != null ? r.turnover : null,
+          amount: r.amount != null && Number.isFinite(Number(r.amount)) ? Number(r.amount) : null,
+          totalCap: Number(r.totalCap) > 0 ? Number(r.totalCap) : null,
+          maxFund: snap.max && snap.max[r.code] > 0 ? Number(snap.max[r.code]) : null,
           lbc: r.lbc,
           lbcBase: r.lbcBase,
           sector: r.sector
@@ -1030,6 +1123,7 @@ module.exports = {
   recordDabanTick,
   readSnapshot,
   auctionRowsFromQuotes,
+  attachMaxFund,
   soonRowsFromQuotes,
   zbRowsFromPool,
   limitUpRowsFromPool,
