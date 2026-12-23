@@ -16,16 +16,33 @@ const { beijingNow, hhmm, round, is20cmCode, isBseCode } = require('./util')
  *  - lowPct  = 本场竞价记录到的最低涨幅
  *  - lastPct = 最新一次快照涨幅（9:25 后就是撮合价）
  *  - pull    = lastPct - lowPct（从最低点拉起的点数）
- *  - weakToStrong = 最低 ≤ -1% 且最新 ≥ +2% 且拉升 ≥ 3 点
- * 路径是观察证据，不单独构成买入条件，也不改严格三关。
- * 打板竞价栏的「竞价弱转强」排序读 weakToStrongBoard：只认路径里真实记录到的样本，
- * 没记录到就空着，不事后用 K 线 / 收盘价倒推；盘前回放上一交易日时只读盘、不覆盖内存里的当日路径。
+ *  - 旧观察口径 weakToStrong = 最低 ≤ -1% 且最新 ≥ +2% 且拉升 ≥ 3 点（竞价中给其它观察模块用）
+ *
+ * 打板竞价栏的「竞价弱转强」榜（weakToStrongBoard）是新口径：只在 9:25 集合竞价定稿后出榜。
+ *  - 定稿必须带 quotePhase='auction-final'（9:25 定稿价 / 集合竞价成交额）才认，只写第一次，不覆盖；
+ *  - 入榜 = 定稿弱转强（最低 ≤ -1%、定稿 ≥ +2%、拉升 ≥ 3 点）+ 防闪刺（9:20 后最高到定稿回落 ≤ 1 点，
+ *    且站上 +2% 已连续 ≥ 30 秒、≥ 3 次采样）+ 资金合理（竞价额 ≥ 500 万，竞价换手率 0.15%–5%）；
+ *  - 9:15–9:25 只记录路径不出榜；没采到 9:25 定稿的旧路径不补算，不事后用 K 线 / 收盘价倒推；
+ *  - 盘前回放上一交易日时只读盘、不覆盖内存里的当日路径。
  */
 
 const CACHE_DIR = path.join(__dirname, '..', '.cache')
 const MAX_CODES = 900
 const PERSIST_INTERVAL = 8000
 const PATH_STAGES = ['trial', 'locked', 'final']
+
+/* 竞价弱转强定稿榜口径（自定观察过滤，不冒充任何第三方字段） */
+const WEAK_RULE = {
+  minPct: -1, // 路径记录到的最低涨幅 ≤ -1%
+  finalMinPct: 2, // 9:25 定稿涨幅 ≥ +2%
+  minPull: 3, // 定稿 − 最低 ≥ 3 个百分点
+  maxDropFromLockedMax: 1, // 9:20 后最高 → 9:25 定稿回落 ≤ 1 个百分点（防冲高回落）
+  minSustainSec: 30, // 站上 +2% 到 9:25 定稿至少持续 30 秒（防一秒拉高）
+  minSustainSamples: 3, // 且至少 3 次连续采样（约 1 秒一次）
+  minAmount: 5e6, // 9:25 集合竞价成交额 ≥ 500 万元
+  minTurnover: 0.15, // 竞价换手率（竞价额 / 流通市值）≥ 0.15%
+  maxTurnover: 5 // 竞价换手率 ≤ 5%
+}
 
 let currentDay = ''
 let paths = new Map()
@@ -34,6 +51,17 @@ let dirty = false
 
 function dayFile(day) {
   return path.join(CACHE_DIR, `auction-path-${day}.json`)
+}
+
+function finiteOrNull(v) {
+  if (v == null || v === '') return null
+  const n = Number(v)
+  return Number.isFinite(n) ? n : null
+}
+
+function roundOrNull(v, digits = 2) {
+  const n = finiteOrNull(v)
+  return n == null ? null : round(n, digits)
 }
 
 function normalizeRow(row) {
@@ -51,7 +79,21 @@ function normalizeRow(row) {
     firstAt: String(row.firstAt || ''),
     minAt: String(row.minAt || ''),
     maxAt: String(row.maxAt || ''),
-    lastAt: String(row.lastAt || '')
+    lastAt: String(row.lastAt || ''),
+    /* 以下为 9:25 定稿口径字段；旧文件没有就保持 null / 0，不事后补算 */
+    finalPct: roundOrNull(row.finalPct, 2),
+    finalPrice: roundOrNull(row.finalPrice, 2),
+    finalAmount: finiteOrNull(row.finalAmount),
+    finalFloatCap: finiteOrNull(row.finalFloatCap),
+    finalTurnover: roundOrNull(row.finalTurnover, 3),
+    finalAt: String(row.finalAt || ''),
+    finalStreak: Math.max(0, Math.floor(Number(row.finalStreak) || 0)),
+    finalSustainSec: Math.max(0, Math.round(Number(row.finalSustainSec) || 0)),
+    lockedMaxPct: roundOrNull(row.lockedMaxPct, 2),
+    lockedMaxAt: String(row.lockedMaxAt || ''),
+    aboveSinceAt: String(row.aboveSinceAt || ''),
+    aboveStreak: Math.max(0, Math.floor(Number(row.aboveStreak) || 0)),
+    aboveSamples: Math.max(0, Math.floor(Number(row.aboveSamples) || 0))
   }
 }
 
@@ -88,6 +130,18 @@ function readDayPaths(day) {
   return out
 }
 
+/* 当日 / 某日已有路径记录的代码（只读，不切日、不覆盖内存）：
+   竞价阶段把它并入行情采样，避免个股掉出涨幅榜后路径停更、9:25 拿不到定稿 */
+function listPathCodes(date) {
+  const out = []
+  const map = readDayPaths(String(date || ''))
+  for (const p of map.values()) {
+    if (!p || !p.code) continue
+    out.push({ code: p.code, name: p.name || '' })
+  }
+  return out
+}
+
 /* 立刻把内存里尚未落盘的路径刷到磁盘（9:25 写定稿快照时调用，避免节流窗口内丢最后几秒样本） */
 function flushAuctionPath() {
   if (!dirty || !currentDay) return false
@@ -119,55 +173,134 @@ function minuteOf(stamp) {
   return Number(m[1]) * 60 + Number(m[2])
 }
 
-/* 每个竞价阶段轮询调用一次；只收主板，路径体积可控 */
-function recordAuctionPath(date, live, stage) {
+function secondsOf(stamp) {
+  const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(String(stamp || ''))
+  if (!m) return null
+  return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3] || 0)
+}
+
+/* 每个竞价阶段轮询调用一次；只收主板，路径体积可控。
+   opts.now 仅用于单测固定时间；生产调用不传，取 beijingNow()。 */
+function recordAuctionPath(date, live, stage, opts = {}) {
   if (!date || !Array.isArray(live) || !live.length) return
   if (!stage || !PATH_STAGES.includes(stage.key)) return
-  const nowStamp = hhmm(beijingNow())
+  const now = opts && opts.now instanceof Date ? opts.now : beijingNow()
+  const nowStamp = hhmm(now)
   /* 双保险：即使阶段判断被伪造 / 传错时间，也只在北京时间 9:15–9:30 留痕，
    * 避免收盘价、隔夜测试数据混进竞价路径 */
   if (nowStamp < '09:15:00' || nowStamp > '09:30:30') return
-  loadDay(String(date))
+  const day = String(date)
+  loadDay(day)
   const stamp = nowStamp.slice(0, 5)
+  const nowSec = secondsOf(nowStamp)
   for (const c of live) {
     if (!c || !c.code || c.pct == null) continue
     if (is20cmCode(c.code) || isBseCode(c.code)) continue
+    const pct = round(Number(c.pct), 2)
+    if (!Number.isFinite(pct)) continue
     let p = paths.get(c.code)
     if (!p) {
       if (paths.size >= MAX_CODES) continue
       p = {
         code: c.code,
         name: c.name || '',
-        firstPct: round(c.pct, 2),
-        minPct: round(c.pct, 2),
-        maxPct: round(c.pct, 2),
-        lastPct: round(c.pct, 2),
-        firstAmount: c.amount == null ? null : c.amount,
-        lastAmount: c.amount == null ? null : c.amount,
-        maxAmount: c.amount == null ? null : c.amount,
+        firstPct: pct,
+        minPct: pct,
+        maxPct: pct,
+        lastPct: pct,
+        firstAmount: c.amount == null ? null : Number(c.amount),
+        lastAmount: c.amount == null ? null : Number(c.amount),
+        maxAmount: c.amount == null ? null : Number(c.amount),
         samples: 0,
         firstAt: stamp,
         minAt: stamp,
         maxAt: stamp,
-        lastAt: stamp
+        lastAt: stamp,
+        finalPct: null,
+        finalPrice: null,
+        finalAmount: null,
+        finalFloatCap: null,
+        finalTurnover: null,
+        finalAt: '',
+        finalStreak: 0,
+        finalSustainSec: 0,
+        lockedMaxPct: null,
+        lockedMaxAt: '',
+        aboveSinceAt: '',
+        aboveStreak: 0,
+        aboveSamples: 0
       }
       paths.set(c.code, p)
     }
     p.samples += 1
     p.name = c.name || p.name
-    p.lastPct = round(c.pct, 2)
+    p.lastPct = pct
     p.lastAt = stamp
-    p.lastAmount = c.amount == null ? null : c.amount
-    if (c.pct < p.minPct) {
-      p.minPct = round(c.pct, 2)
+    p.lastAmount = c.amount == null ? null : Number(c.amount)
+    if (pct < p.minPct) {
+      p.minPct = pct
       p.minAt = stamp
     }
-    if (c.pct > p.maxPct) {
-      p.maxPct = round(c.pct, 2)
+    if (pct > p.maxPct) {
+      p.maxPct = pct
       p.maxAt = stamp
     }
-    if (c.amount != null && (p.maxAmount == null || c.amount > p.maxAmount)) {
-      p.maxAmount = c.amount
+    if (c.amount != null && (p.maxAmount == null || Number(c.amount) > p.maxAmount)) {
+      p.maxAmount = Number(c.amount)
+    }
+
+    /* 9:25 定稿口径：只认当日竞价真实样本（带 quotePhase 时要求 auction / auction-final；
+       缺省视为旧调用，只记连续站上与锁定段，不写定稿） */
+    const phase = String(c.quotePhase || '')
+    const quoteDate = String(c.quoteDate || '')
+    const dateOk = !quoteDate || quoteDate === day
+    const phaseOk = phase === '' || phase === 'auction' || phase === 'auction-final'
+    if (dateOk && phaseOk) {
+      const isFinalQuote = phase === 'auction-final'
+      const post920 = isFinalQuote || ((stage.key === 'locked' || stage.key === 'final') && phase !== 'prev')
+      /* 9:20 后最高：用于判「冲高回落 / 一秒拉高又掉下去」；9:25 定稿写入后冻结，不再被定稿后的帧改写 */
+      if (post920 && p.finalPct == null && (p.lockedMaxPct == null || pct > p.lockedMaxPct)) {
+        p.lockedMaxPct = pct
+        p.lockedMaxAt = stamp
+      }
+      /* 站上 +2% 的连续样本：记录从何时开始、连续几次采样（断掉就清零重来） */
+      if (pct >= WEAK_RULE.finalMinPct) {
+        if (!(p.aboveStreak > 0) || !p.aboveSinceAt) {
+          p.aboveSinceAt = nowStamp
+          p.aboveStreak = 1
+        } else {
+          p.aboveStreak += 1
+        }
+        p.aboveSamples += 1
+      } else {
+        p.aboveStreak = 0
+        p.aboveSinceAt = ''
+      }
+      /* 9:25 集合竞价定稿：只认 quotePhase='auction-final' 的那一帧，只写第一次，之后不覆盖 */
+      if (isFinalQuote && p.finalPct == null) {
+        const amount = finiteOrNull(c.amount)
+        const floatCap = finiteOrNull(c.floatCap)
+        const cap = floatCap != null && floatCap > 0 ? floatCap : null
+        let turnover = null
+        if (amount != null && cap) {
+          turnover = round((amount / cap) * 100, 3)
+        } else {
+          const t = finiteOrNull(c.turnover)
+          if (t != null && t >= 0) turnover = round(t, 3)
+        }
+        const since = secondsOf(p.aboveSinceAt)
+        p.finalPct = pct
+        p.finalPrice = roundOrNull(c.price, 2)
+        p.finalAmount = amount
+        p.finalFloatCap = cap
+        p.finalTurnover = turnover
+        p.finalAt = nowStamp
+        p.finalStreak = pct >= WEAK_RULE.finalMinPct ? p.aboveStreak : 0
+        p.finalSustainSec =
+          pct >= WEAK_RULE.finalMinPct && since != null && nowSec != null
+            ? Math.max(0, nowSec - since)
+            : 0
+      }
     }
     dirty = true
   }
@@ -199,9 +332,62 @@ function summarize(p) {
     firstAmount: p.firstAmount,
     lastAmount: p.lastAmount,
     maxAmount: p.maxAmount,
+    /* 9:25 定稿相关（旧路径文件没有就是 null / 0） */
+    finalPct: finiteOrNull(p.finalPct),
+    finalAmount: finiteOrNull(p.finalAmount),
+    finalTurnover: finiteOrNull(p.finalTurnover),
+    finalAt: p.finalAt || '',
+    lockedMaxPct: finiteOrNull(p.lockedMaxPct),
+    finalStreak: Number(p.finalStreak) || 0,
+    finalSustainSec: Number(p.finalSustainSec) || 0,
     /* 9:15 就在记录，才配说“9:15 最低 -X%”；否则只能说“记录到的最低” */
     fromOpen: p.firstAt <= '09:16'
   }
+}
+
+/* 9:25 定稿弱转强判定：返回通过 / 卡在哪一步（for 榜单解释空态用） */
+function judgeWeakFinal(p) {
+  const finalPct = finiteOrNull(p && p.finalPct)
+  if (finalPct == null) return { ok: false, reason: 'noFinal' }
+  const minPct = finiteOrNull(p.minPct)
+  const pull = minPct == null ? null : round(finalPct - minPct, 2)
+  if (
+    minPct == null ||
+    !(minPct <= WEAK_RULE.minPct) ||
+    !(finalPct >= WEAK_RULE.finalMinPct) ||
+    pull < WEAK_RULE.minPull
+  ) {
+    return { ok: false, reason: 'notWeak', pull }
+  }
+  const lockedMaxPct = finiteOrNull(p.lockedMaxPct)
+  const drop = lockedMaxPct == null ? null : round(lockedMaxPct - finalPct, 2)
+  const sustainSec = Math.max(0, Number(p.finalSustainSec) || 0)
+  const streak = Math.max(0, Math.floor(Number(p.finalStreak) || 0))
+  if (
+    lockedMaxPct == null ||
+    drop == null ||
+    drop > WEAK_RULE.maxDropFromLockedMax ||
+    sustainSec < WEAK_RULE.minSustainSec ||
+    streak < WEAK_RULE.minSustainSamples
+  ) {
+    return { ok: false, reason: 'flash', lockedMaxPct, drop, sustainSec, streak }
+  }
+  const amount = finiteOrNull(p.finalAmount)
+  const floatCap = finiteOrNull(p.finalFloatCap)
+  let turnover = finiteOrNull(p.finalTurnover)
+  if (amount != null && floatCap != null && floatCap > 0) {
+    turnover = round((amount / floatCap) * 100, 3)
+  }
+  if (
+    amount == null ||
+    amount < WEAK_RULE.minAmount ||
+    turnover == null ||
+    turnover < WEAK_RULE.minTurnover ||
+    turnover > WEAK_RULE.maxTurnover
+  ) {
+    return { ok: false, reason: 'fund', amount, turnover }
+  }
+  return { ok: true, reason: 'pass', pull, lockedMaxPct, drop, sustainSec, streak, amount, floatCap, turnover }
 }
 
 function getAuctionPath(date, code) {
@@ -231,46 +417,74 @@ function pathSnapshot(date) {
   }
 }
 
-/* 竞价弱转强榜（观察层）：当日路径里满足「最低 ≤ -1%、最新 ≥ +2%、拉升 ≥ 3 点」的个股。
- * 按拉升点数从高到低（同拉升比最新涨幅，再比竞价额）；pathCount = 当日有路径记录的个股总数，
- * 用来区分「记录了但没有达标」和「根本没记录」——后者不补算、不硬凑。只读，不动内存里的当日路径。 */
+/* 竞价弱转强定稿榜（观察层）：只认 9:25 定稿（quotePhase='auction-final'）那一帧，
+   再按「定稿弱转强 + 防闪刺 + 资金合理」过滤。9:15–9:25 只记录路径不出榜；
+   旧路径没有 finalPct 就计入 rejected.noFinal，不事后补算。
+   排序：拉升点数 → 定稿涨幅 → 竞价额。只读，不动内存里的当日路径。 */
 function weakToStrongBoard(date, limit = 20) {
   const day = String(date || '')
   const map = readDayPaths(day)
   const rows = []
+  const rejected = { noFinal: 0, notWeak: 0, flash: 0, fund: 0 }
+  let finalCount = 0
   for (const p of map.values()) {
-    const s = summarize(p)
-    if (!s || !s.weakToStrong) continue
+    if (!p || !p.code) continue
+    const j = judgeWeakFinal(p)
+    if (j.reason === 'noFinal') {
+      rejected.noFinal += 1
+      continue
+    }
+    finalCount += 1
+    if (!j.ok) {
+      if (rejected[j.reason] != null) rejected[j.reason] += 1
+      continue
+    }
+    const firstMin = minuteOf(p.firstAt)
+    const lastMin = minuteOf(p.lastAt)
+    const spanMin = firstMin != null && lastMin != null ? Math.max(0, lastMin - firstMin) : 0
     rows.push({
       code: p.code,
-      name: p.name,
-      firstPct: s.firstPct,
-      minPct: s.minPct,
-      maxPct: s.maxPct,
-      lastPct: s.lastPct,
-      pull: s.pull,
-      minAt: s.minAt,
-      maxAt: s.maxAt,
-      lastAt: s.lastAt,
-      firstAt: s.firstAt,
-      lastAmount: s.lastAmount,
-      maxAmount: s.maxAmount,
-      samples: s.samples,
-      spanMin: s.spanMin,
-      fromOpen: s.fromOpen
+      name: p.name || '',
+      firstPct: p.firstPct,
+      minPct: p.minPct,
+      maxPct: p.maxPct,
+      pull: j.pull,
+      finalPct: finiteOrNull(p.finalPct),
+      finalPrice: finiteOrNull(p.finalPrice),
+      finalAmount: j.amount,
+      finalFloatCap: j.floatCap,
+      finalTurnover: j.turnover,
+      finalAt: p.finalAt || '',
+      finalStreak: j.streak,
+      finalSustainSec: j.sustainSec,
+      lockedMaxPct: j.lockedMaxPct,
+      lockedMaxAt: p.lockedMaxAt || '',
+      dropFromLockedMax: j.drop,
+      minAt: p.minAt || '',
+      maxAt: p.maxAt || '',
+      firstAt: p.firstAt || '',
+      lastAt: p.lastAt || '',
+      lastPct: p.lastPct,
+      lastAmount: finiteOrNull(p.lastAmount),
+      maxAmount: finiteOrNull(p.maxAmount),
+      samples: Number(p.samples) || 0,
+      spanMin,
+      fromOpen: p.firstAt <= '09:16'
     })
   }
   rows.sort(
     (a, b) =>
       b.pull - a.pull ||
-      b.lastPct - a.lastPct ||
-      (Number(b.lastAmount) || 0) - (Number(a.lastAmount) || 0)
+      b.finalPct - a.finalPct ||
+      (Number(b.finalAmount) || 0) - (Number(a.finalAmount) || 0)
   )
   const cap = Number(limit) > 0 ? Math.floor(Number(limit)) : rows.length
   return {
     date: day,
     pathCount: map.size,
+    finalCount,
     count: rows.length,
+    rejected,
     rows: rows.slice(0, cap)
   }
 }
@@ -280,5 +494,8 @@ module.exports = {
   getAuctionPath,
   pathSnapshot,
   weakToStrongBoard,
-  flushAuctionPath
+  flushAuctionPath,
+  listPathCodes,
+  judgeWeakFinal,
+  WEAK_RULE
 }

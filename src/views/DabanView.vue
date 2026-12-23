@@ -13,8 +13,8 @@ const emit = defineEmits(['close'])
 
 const TAB_KEYS = ['auction', 'soon', 'vane', 'limitUp']
 const TAB_FALLBACK = { auction: '竞价', soon: '即将涨停', vane: '风向标', limitUp: '涨停' }
-const STATE_TEXT = { live: '实时', snapshot: '快照', result: '结果', idle: '未生成' }
-const WEAK_COLS = ['股票名称', '拉升 ▼', '竞价涨幅', '板块']
+const STATE_TEXT = { live: '实时', snapshot: '快照', result: '结果', pending: '待定稿', idle: '未生成' }
+const WEAK_COLS = ['股票名称', '拉升 ▼', '定稿涨幅', '板块']
 const LIMIT_SORTS = [
   { key: 'seal', label: '封单额' },
   { key: 'lbc', label: '连板' },
@@ -390,7 +390,7 @@ const emptyInfo = computed(() => {
   return { title: '涨停池暂时为空', sub: '东财涨停池尚未返回数据，稍后自动重试。' }
 })
 
-/* ---------- 竞价弱转强（观察层，挂在竞价栏下方；由后端 auction-path 的 9:15–9:30 路径留痕生成） ---------- */
+/* ---------- 竞价弱转强（观察层，挂在竞价栏下方；只在 9:25 集合竞价定稿后出榜，9:15–9:25 只记录路径） ---------- */
 const weak = computed(() => {
   if (activeKey.value !== 'auction') return null
   const t = cur.value
@@ -400,18 +400,39 @@ const weak = computed(() => {
 const weakSortHint = computed(() => {
   const w = weak.value
   if (!w) return ''
-  return w.state === 'live'
-    ? '按拉升点数从高到低 · 同拉升比最新涨幅 · 约 1 秒刷新'
-    : '按拉升点数从高到低 · 同拉升比最新涨幅'
+  if (w.state === 'pending') return '9:15–9:25 只记录路径、不出榜 · 9:25 集合竞价定稿后按「定稿弱转强 + 不闪刺 + 资金合理」过滤出榜'
+  const base = '9:25 定稿榜 · 按拉升点数从高到低（同拉升比定稿涨幅，再比竞价额）'
+  return w.state === 'live' ? `${base} · 约 1 秒刷新` : base
 })
 
 const weakEmpty = computed(() => {
   const w = weak.value
   if (!w) return { title: '', sub: '' }
-  if (Number(w.pathCount) > 0) {
+  if (w.state === 'pending') {
+    if (w.syncing) {
+      return {
+        title: '9:25 定稿同步中',
+        sub: '腾讯行情还在同步 9:25 定稿价；同步完成前不出榜，也不把 9:24 的虚拟撮合价当定稿。'
+      }
+    }
     return {
-      title: '当日没有水下弱转强',
-      sub: `当日竞价路径记录了 ${w.pathCount} 只，没有满足「最低 ≤ -1%、最新 ≥ +2%、拉升 ≥ 3 点」的个股；不降标准、不硬凑。`
+      title: '9:25 定稿后才出榜',
+      sub: '9:15–9:25 只记录竞价路径，不提前推荐；9:25 集合竞价定稿后按「定稿弱转强 + 9:20 后不冲高回落 + 竞价额 / 竞价换手合理」过滤出榜。'
+    }
+  }
+  const pathCount = Number(w.pathCount) || 0
+  const finalCount = Number(w.finalCount) || 0
+  if (pathCount > 0 && finalCount <= 0) {
+    return {
+      title: '当日路径没有 9:25 定稿记录',
+      sub: `路径里记录了 ${pathCount} 只，但都没有 9:25 定稿状态（旧记录，或 9:25–9:30 服务未在线采样）；不事后补算，下一交易日 9:15 起重新留痕。`
+    }
+  }
+  if (finalCount > 0) {
+    const r = w.rejected || {}
+    return {
+      title: '9:25 定稿没有通过过滤的弱转强',
+      sub: `9:25 定稿 ${finalCount} 只：弱转强未达标 ${Number(r.notWeak) || 0} 只、一秒拉高 / 冲高回落 / 持续不足 ${Number(r.flash) || 0} 只、竞价额或竞价换手不合理 ${Number(r.fund) || 0} 只；不降标准、不硬凑。`
     }
   }
   return {
@@ -420,7 +441,7 @@ const weakEmpty = computed(() => {
   }
 })
 
-/* 弱转强行也套用同一套四列单元格模型：拉升点数（含进度条）· 最新涨幅 · 板块 */
+/* 弱转强行也套用同一套四列单元格模型：拉升点数（含进度条）· 9:25 定稿涨幅 · 板块 */
 const weakViewRows = computed(() => {
   const w = weak.value
   const list = w && Array.isArray(w.rows) ? w.rows : []
@@ -428,7 +449,14 @@ const weakViewRows = computed(() => {
   const top = Math.max(1, ...list.map((r) => Number(r.pull) || 0))
   return list.map((r, i) => {
     const pull = Number(r.pull) || 0
-    const amount = r.lastAmount != null && Number(r.lastAmount) > 0 ? Number(r.lastAmount) : null
+    const finalPct = r.finalPct != null ? Number(r.finalPct) : null
+    const amount = r.finalAmount != null && Number(r.finalAmount) > 0 ? Number(r.finalAmount) : null
+    const turnover = r.finalTurnover != null ? Number(r.finalTurnover) : null
+    const lockedMax = r.lockedMaxPct != null ? Number(r.lockedMaxPct) : null
+    const drop = r.dropFromLockedMax != null ? Number(r.dropFromLockedMax) : null
+    const sustainSec = Number(r.finalSustainSec) || 0
+    const streak = Number(r.finalStreak) || 0
+    const finalAt = String(r.finalAt || '').slice(0, 5) || '09:25'
     return {
       key: r.code || `w${i}`,
       rank: String(i + 1).padStart(2, '0'),
@@ -443,13 +471,21 @@ const weakViewRows = computed(() => {
         sub: `从 ${fmtPct(r.minPct)} 拉起`,
         tone: pull >= 5 ? 'is-up' : 'is-gold'
       },
-      m2: { text: fmtPct(r.lastPct), sub: turnoverSub(r.turnover), tone: pctTone(r.lastPct) },
+      m2: {
+        text: fmtPct(finalPct),
+        sub: r.finalPrice != null ? `定稿价 ${fmtPrice(r.finalPrice)}` : '9:25 定稿',
+        tone: pctTone(finalPct)
+      },
       m3: { text: r.sector || '--', tone: '', kind: 'sector' },
       meta: [
-        { t: `${r.minAt || '--:--'} 最低 → ${r.lastAt || '--:--'} 最新` },
-        { t: r.fromOpen ? '9:15 起记录' : `${r.firstAt || '--:--'} 起记录` },
-        { t: `样本 ${Number(r.samples) || 0} 次` },
-        ...(amount != null ? [{ t: `竞价额 ${fmtMoney(amount, { sign: false })}` }] : [])
+        { t: `${r.minAt || '--:--'} 最低 → ${finalAt} 定稿` },
+        ...(lockedMax != null
+          ? [{ t: `9:20 后最高 ${fmtPct(lockedMax)}${drop != null ? `（回落 ${drop.toFixed(2)} 点）` : ''}` }]
+          : []),
+        { t: `站上 +2% 持续 ${sustainSec} 秒 / ${streak} 次` },
+        ...(amount != null ? [{ t: `竞价额 ${fmtMoney(amount, { sign: false })}` }] : []),
+        ...(turnover != null ? [{ t: `竞价换手 ${turnover.toFixed(2)}%` }] : []),
+        { t: `样本 ${Number(r.samples) || 0} 次` }
       ]
     }
   })
@@ -725,7 +761,7 @@ onBeforeUnmount(() => {
           <p class="db-weak-meta">
             <span>{{ weak.phaseLabel }}</span>
             <span class="db-weak-sep">·</span>
-            <span class="mono">{{ weak.dateLabel }} 路径记录 {{ weak.pathCount }} 只</span>
+            <span class="mono">{{ weak.dateLabel }} 路径记录 {{ weak.pathCount }} 只 · 9:25 定稿 {{ weak.finalCount || 0 }} 只</span>
           </p>
           <p class="db-weak-hint">{{ weakSortHint }}</p>
 

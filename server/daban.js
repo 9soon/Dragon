@@ -8,10 +8,13 @@
  *            9:30 后只回放当日 9:25 定稿快照，缺失就明说「未记录、不事后补算」。
  *            公开行情拿不到开盘啦「涨停委买额」里的逐价委托明细（未在涨停价成交的那部分涨停价买单），
  *            本模块不冒充那个数。
- *            竞价栏下方另有「竞价弱转强」排序（tabs.auction.weak）：读 auction-path 的 9:15–9:30 路径留痕，
- *            记录到最低 ≤ -1%、最新 ≥ +2%、拉升 ≥ 3 点的个股按拉升点数从高到低排；竞价 / 9:25 同步期
- *            本模块也会把每帧行情写进路径（与竞价页共用同一份记录），页面约 1 秒刷新；盘后只回放、
- *            没记录就空着不补算。
+ *            竞价栏下方另有「竞价弱转强」排序（tabs.auction.weak）：只在 9:25 集合竞价定稿后出榜。
+ *            9:15–9:25 只记录路径（试撮 / 锁单）不出榜；9:25 定稿后入榜要同时满足：
+ *            定稿弱转强（路径最低 ≤ -1%、定稿 ≥ +2%、拉升 ≥ 3 点）+ 防闪刺（9:20 后最高到定稿回落 ≤ 1 点，
+ *            站上 +2% 已连续 ≥ 30 秒 / ≥ 3 次采样）+ 资金合理（竞价额 ≥ 500 万，竞价换手 0.15%–5%）。
+ *            竞价阶段把全部路径股并入行情采样（约 1 秒一帧），9:25 定稿那一帧（quotePhase='auction-final'）
+ *            写入 finalPct / finalAmount / finalTurnover；旧路径没有定稿记录就明说，不补算。
+ *            盘后只回放路径文件里记下的 9:25 定稿结果，没记录就空着不补算。
  *   即将涨停 盘中距涨停 ≤2% 且尚未封板的贴板股；收盘后改看今日炸板池（曾涨停未封住）。
  *   风向标   上一交易日 2 板以上高标今日表现：竞价涨幅（开盘价 vs 昨收，9:25 定稿价就是开盘价）、
  *            现价、晋级（今日涨停池）/ 炸板（今日炸板池）/ 断板。
@@ -53,7 +56,7 @@ const {
   scanMarketLeaders,
   tencentQuotes
 } = require('./eastmoney')
-const { recordAuctionPath, weakToStrongBoard, flushAuctionPath } = require('./auction-path')
+const { recordAuctionPath, weakToStrongBoard, flushAuctionPath, listPathCodes, WEAK_RULE } = require('./auction-path')
 
 const CACHE_DIR = path.join(__dirname, '..', '.cache')
 const DABAN_DIR = path.join(CACHE_DIR, 'daban')
@@ -65,10 +68,17 @@ const ZB_CAP = 40
 const WEAK_ROW_CAP = 20
 /* 竞价 / 盘中实时行情缓存最多容忍 500ms 旧数据（腾讯默认 800ms），刷新节奏才能压到约 1 秒 */
 const LIVE_QUOTE_MAX_AGE = 500
+/* 竞价 / 9:25 同步期把已留下路径的个股也纳入采样（最多 1200 只，按 60 只/批），
+   否则个股掉出涨幅前 100 后路径停更，9:25 拿不到定稿状态 */
+const AUCTION_QUOTE_CAP = 1200
 const WEAK_FOOT =
-  '弱转强 = 9:15–9:30 竞价路径里「记录到的最低涨幅 ≤ -1%、最新涨幅 ≥ +2%、拉升 ≥ 3 个百分点」（拉升 = 最新涨幅 − 最低涨幅）。' +
-  '路径来自竞价期间每次轮询的真实快照（打板页或竞价页在线时约 1 秒记一次），样本数 = 该股当日实际记录次数；没被采样到的时段不知道，不补算、不事后用 K 线或收盘价倒推。' +
-  '按拉升点数从高到低排序，同拉升比最新涨幅，再比竞价额。路径只是观察证据，不单独构成买入条件，不改变严格三关。'
+  `9:25 集合竞价定稿后才出榜：9:15–9:25 只记录竞价路径，不提前推荐。` +
+  `入榜须同时满足：① 定稿弱转强：路径记录到的最低涨幅 ≤ ${WEAK_RULE.minPct}%、9:25 定稿涨幅 ≥ +${WEAK_RULE.finalMinPct}%、拉升（定稿 − 最低）≥ ${WEAK_RULE.minPull} 个百分点；` +
+  `② 不是一秒拉高又掉下去：9:20 后最高涨幅到 9:25 定稿回落 ≤ ${WEAK_RULE.maxDropFromLockedMax} 个百分点，且 9:25 前站上 +${WEAK_RULE.finalMinPct}% 已连续 ≥ ${WEAK_RULE.minSustainSec} 秒、≥ ${WEAK_RULE.minSustainSamples} 次采样；` +
+  `③ 资金合理：9:25 集合竞价成交额 ≥ ${Math.round(WEAK_RULE.minAmount / 1e4)} 万元，且竞价换手率（竞价额 / 流通市值）在 ${WEAK_RULE.minTurnover}%–${WEAK_RULE.maxTurnover}% 之间。` +
+  `路径与定稿来自竞价期间每次轮询的真实行情（打板 / 竞价采样在线时约 1 秒记一次，路径股全程纳入采样），样本数 = 该股当日实际记录次数；没采到 9:25 定稿的旧路径不补算、不事后用 K 线或收盘价倒推。` +
+  `9:25 定稿价与集合竞价成交额来自腾讯行情 quotePhase='auction-final' 那一帧，只写第一次不覆盖。` +
+  `按拉升点数从高到低排序，同拉升比定稿涨幅，再比竞价额；这是观察层的自定过滤，不冒充任何第三方字段，也不单独构成买入条件、不改变严格三关。`
 
 function mmdd(stamp) {
   if (!stamp || String(stamp).length !== 8) return ''
@@ -393,20 +403,15 @@ function vaneRowsFrom({ base, quotesByCode, todaySet, zbSet, phaseKey, cursor, s
 }
 
 /**
- * 竞价弱转强榜行：输入 auction-path 的 weakToStrongBoard 结果，补齐板块 / 连板标签。
- * 只有实时阶段（竞价 / 9:25 同步期）才附带腾讯行情换手；回放阶段不拿收盘价、收盘换手来补，
- * 只展示路径里真实记录到的涨幅轨迹（最低 → 最新、时点、样本数、竞价额）。
+ * 竞价弱转强榜行：输入 auction-path 的 weakToStrongBoard 结果（9:25 定稿过滤后的行），
+ * 补齐板块 / 连板标签。定稿涨幅、竞价额、竞价换手、持续秒数都只取路径里 9:25 定稿那一帧记下的值，
+ * 不拿盘中现价、收盘价或收盘换手来补；缺失就留空 / 不出现在榜上。
  */
-function weakRowsFrom({ board, metaByCode, quotesByCode, live = false, cap = WEAK_ROW_CAP } = {}) {
+function weakRowsFrom({ board, metaByCode, cap = WEAK_ROW_CAP } = {}) {
   const out = []
   for (const w of (board && board.rows) || []) {
     if (!w || !w.code || !isMainBoard(w.code)) continue
     const meta = (metaByCode && metaByCode.get(w.code)) || {}
-    const q = live && quotesByCode ? quotesByCode.get(w.code) : null
-    /* 只认当日行情：旧日期行情（停牌 / 缓存残留）的换手不留用 */
-    const fresh = !!(q && (!board.date || q.quoteDate === board.date))
-    const turnover =
-      fresh && q.turnover != null && Number.isFinite(Number(q.turnover)) ? round(Number(q.turnover), 2) : null
     out.push({
       code: w.code,
       secid: secidOf(w.code, meta.market),
@@ -418,25 +423,41 @@ function weakRowsFrom({ board, metaByCode, quotesByCode, live = false, cap = WEA
       firstPct: w.firstPct,
       minPct: w.minPct,
       maxPct: w.maxPct,
-      lastPct: w.lastPct,
       pull: w.pull,
+      finalPct: w.finalPct != null && Number.isFinite(Number(w.finalPct)) ? round(Number(w.finalPct), 2) : null,
+      finalPrice:
+        w.finalPrice != null && Number.isFinite(Number(w.finalPrice)) ? round(Number(w.finalPrice), 2) : null,
+      finalPrice: w.finalPrice != null && Number.isFinite(Number(w.finalPrice)) ? round(Number(w.finalPrice), 2) : null,
+      finalAmount:
+        w.finalAmount != null && Number.isFinite(Number(w.finalAmount)) ? Math.round(Number(w.finalAmount)) : null,
+      finalFloatCap:
+        w.finalFloatCap != null && Number(w.finalFloatCap) > 0 ? Math.round(Number(w.finalFloatCap)) : null,
+      finalTurnover:
+        w.finalTurnover != null && Number.isFinite(Number(w.finalTurnover)) ? round(Number(w.finalTurnover), 3) : null,
+      finalAt: w.finalAt || '',
+      finalStreak: Math.max(0, Math.floor(Number(w.finalStreak) || 0)),
+      finalSustainSec: Math.max(0, Math.round(Number(w.finalSustainSec) || 0)),
+      lockedMaxPct:
+        w.lockedMaxPct != null && Number.isFinite(Number(w.lockedMaxPct)) ? round(Number(w.lockedMaxPct), 2) : null,
+      lockedMaxAt: w.lockedMaxAt || '',
+      dropFromLockedMax:
+        w.dropFromLockedMax != null && Number.isFinite(Number(w.dropFromLockedMax))
+          ? round(Number(w.dropFromLockedMax), 2)
+          : null,
       minAt: w.minAt || '',
       maxAt: w.maxAt || '',
-      lastAt: w.lastAt || '',
       firstAt: w.firstAt || '',
-      lastAmount: w.lastAmount == null ? null : Number(w.lastAmount),
-      maxAmount: w.maxAmount == null ? null : Number(w.maxAmount),
+      lastAt: w.lastAt || '',
       samples: Number(w.samples) || 0,
       spanMin: Number(w.spanMin) || 0,
-      fromOpen: !!w.fromOpen,
-      turnover
+      fromOpen: !!w.fromOpen
     })
   }
   out.sort(
     (a, b) =>
       (Number(b.pull) || 0) - (Number(a.pull) || 0) ||
-      (Number(b.lastPct) || 0) - (Number(a.lastPct) || 0) ||
-      (Number(b.lastAmount) || 0) - (Number(a.lastAmount) || 0)
+      (Number(b.finalPct) || 0) - (Number(a.finalPct) || 0) ||
+      (Number(b.finalAmount) || 0) - (Number(a.finalAmount) || 0)
   )
   return cap > 0 ? out.slice(0, cap) : out
 }
@@ -618,6 +639,13 @@ async function buildDaban({ dashboard, now = beijingNow() } = {}) {
       scanOk = false
     }
   }
+  /* 竞价 / 9:25 定稿期把当日路径里出现过的代码并进样本：路径股掉出涨幅前 100 后也能继续采样到 9:25 定稿，
+     否则路径会停在掉榜那一刻（之前弱转强推荐里出现过路径停在 9:16 的旧数据） */
+  const pathSeed = key === 'auction' || key === 'waiting' ? listPathCodes(cursor) : []
+  for (const p of pathSeed) {
+    if (!p || !p.code) continue
+    addMeta({ code: p.code, name: p.name || '' }, 'prev', false)
+  }
 
   /* 3) 涨跌停辅助集合（今日涨停池 / 炸板池） */
   const todaySet = todayPool ? new Set(todayPool.items.map((x) => x.code)) : null
@@ -656,8 +684,12 @@ async function buildDaban({ dashboard, now = beijingNow() } = {}) {
     for (const p of vaneBase) pushCode(p.code)
     for (const x of (todayPool && todayPool.items) || []) pushCode(x.code)
     for (const q of scanItems) pushCode(q.code)
+    for (const p of pathSeed) pushCode(p.code)
     for (const m of metaByCode.values()) pushCode(m.code)
-    quotes = await fetchQuotesChunked(picked.slice(0, 360), LIVE_QUOTE_MAX_AGE)
+    /* 竞价 / 9:25 定稿期样本放大到 1200：路径股全部覆盖，保证 9:25 定稿能落到每一只记录过的股票；
+       其余时段维持 360 */
+    const pickCap = key === 'auction' || key === 'waiting' ? AUCTION_QUOTE_CAP : 360
+    quotes = await fetchQuotesChunked(picked.slice(0, pickCap), LIVE_QUOTE_MAX_AGE)
   } else if (key === 'closed' && vaneBase.length) {
     quotes = await fetchQuotesChunked(vaneBase.map((p) => p.secid || secidOf(p.code, p.market)))
   }
@@ -675,7 +707,18 @@ async function buildDaban({ dashboard, now = beijingNow() } = {}) {
       if (!q || !q.code || q.pct == null) continue
       if (q.quoteDate !== cursor) continue
       if (!isMainBoard(q.code) || isStName(q.name)) continue
-      pathLive.push({ code: q.code, name: q.name, pct: q.pct, amount: q.amount == null ? null : q.amount })
+      pathLive.push({
+        code: q.code,
+        name: q.name,
+        pct: q.pct,
+        amount: q.amount == null ? null : q.amount,
+        price: q.price,
+        floatCap: q.floatCap,
+        turnover: q.turnover,
+        quotePhase: q.quotePhase || '',
+        quoteDate: q.quoteDate || '',
+        quoteTime: q.quoteTime || ''
+      })
     }
     recordAuctionPath(cursor, pathLive, { key: stageKey })
   }
@@ -806,39 +849,44 @@ async function buildDaban({ dashboard, now = beijingNow() } = {}) {
     }
   }
 
-  /* 6.1) 竞价弱转强（观察层）：直接读 9:15–9:30 路径留痕，不另算一套指标。
-     竞价 / 9:25 同步期是实时榜（6 步之前刚把这一帧行情写进路径，最新涨幅与行情同步）；
-     盘中 / 盘后 / 盘前只回放路径文件里真实记录到的样本，没记录就明说，不事后补算。 */
+  /* 6.1) 竞价弱转强（观察层）：只在 9:25 集合竞价定稿后出榜。
+     9:15–9:25 只记录路径（试撮 / 锁单期页面只显示进行中，不出榜）；
+     9:25–9:30 定稿同步后按「定稿弱转强 + 9:20 后不冲高回落（防一秒拉高再掉下去）+ 竞价额 / 竞价换手合理」过滤；
+     盘中 / 盘后 / 盘前只回放路径文件里真实记录到的 9:25 定稿样本，旧路径没有定稿字段就诚实留空，不事后补算。 */
   const weakLive = key === 'auction' || key === 'waiting'
   const weakBoard = weakToStrongBoard(auctionDate, WEAK_ROW_CAP)
-  const weakRows = weakRowsFrom({
-    board: weakBoard,
-    metaByCode,
-    quotesByCode: weakLive ? quotesByCode : null,
-    live: weakLive,
-    cap: WEAK_ROW_CAP
-  })
+  const weakSynced = key === 'waiting' && !!auctionTab.synced
+  const weakPending = key === 'auction' || (key === 'waiting' && !weakSynced)
+  const weakRows = weakPending ? [] : weakRowsFrom({ board: weakBoard, metaByCode, cap: WEAK_ROW_CAP })
   const weakSameDay = auctionDate === today
+  const weakPhaseLabel = weakLive
+    ? weakPending
+      ? key === 'waiting'
+        ? '9:25 定稿同步中 · 定稿后出榜'
+        : auctionTab.trial
+          ? '9:15–9:20 试撮可撤单 · 路径记录中 · 9:25 定稿后出榜'
+          : '9:20 后锁单 · 路径记录中 · 9:25 定稿后出榜'
+      : '9:25 定稿榜'
+    : weakBoard.pathCount > 0
+      ? weakBoard.finalCount > 0
+        ? weakSameDay
+          ? '今日 9:25 定稿 · 回放'
+          : '上一交易日 9:25 定稿 · 回放'
+        : weakSameDay
+          ? '今日竞价路径回放 · 无 9:25 定稿记录'
+          : '上一交易日竞价路径回放 · 无 9:25 定稿记录'
+      : '未记录'
   auctionTab.weak = {
     key: 'weak',
     label: '竞价弱转强',
-    state: weakLive ? 'live' : weakBoard.pathCount > 0 ? 'snapshot' : 'idle',
+    state: weakPending ? 'pending' : weakLive ? 'live' : weakBoard.pathCount > 0 ? 'snapshot' : 'idle',
     count: weakRows.length,
     pathCount: weakBoard.pathCount,
+    finalCount: weakBoard.finalCount,
+    rejected: weakBoard.rejected || null,
+    syncing: key === 'waiting' && !weakSynced,
     dateLabel: mmdd(auctionDate),
-    phaseLabel: weakLive
-      ? key === 'waiting'
-        ? auctionTab.synced
-          ? '9:25 定稿路径'
-          : '9:25 定稿同步中 · 路径实时'
-        : auctionTab.trial
-          ? '竞价路径实时 · 试撮可撤单'
-          : '竞价路径实时 · 9:20 后不可撤单'
-      : weakBoard.pathCount > 0
-        ? weakSameDay
-          ? '今日竞价路径回放'
-          : '上一交易日竞价路径回放'
-        : '未记录',
+    phaseLabel: weakPhaseLabel,
     foot: WEAK_FOOT,
     rows: weakRows
   }

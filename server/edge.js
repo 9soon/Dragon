@@ -3502,6 +3502,8 @@ async function buildAuction({ dashboard, profile = null, now = beijingNow() }) {
       amountRatio: amountRatio == null ? null : round(amountRatio, 2),
       volRatio: q.volRatio,
       quoteTime: q.quoteTime || '',
+      quotePhase: q.quotePhase || '',
+      quoteDate: q.quoteDate || '',
       open: q.open,
       high: q.high,
       low: q.low,
