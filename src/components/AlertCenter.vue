@@ -101,6 +101,15 @@ const tailVisible = computed(() => {
 })
 const tailItems = computed(() => (tailBoard.value && tailBoard.value.items) || [])
 
+/* 尾盘超预期只在留痕属于当天时才画分时：历史留痕不拿今天的走势冒充 */
+const tailStamp = computed(() =>
+  String((tailBoard.value && tailBoard.value.tradeDate) || '').replace(/-/g, '')
+)
+function showTailTrend(t) {
+  if (!t || !t.code) return false
+  return /^\d{8}$/.test(tailStamp.value) && tailStamp.value === todayStamp.value
+}
+
 watch(
   () => props.open,
   (open) => {
@@ -283,6 +292,9 @@ function verify(item) {
             <span v-if="t.sectorSealCount">板块核心 {{ t.sectorSealCount }} 只</span>
             <span>基因 {{ t.geneScore }}</span>
             <span v-if="t.volRatio != null">量比 {{ fmtNum(t.volRatio, 2) }}</span>
+          </div>
+          <div v-if="showTailTrend(t)" class="ae-trend">
+            <MiniTrend :code="t.code" :height="40" />
           </div>
           <p class="ac-tail-why">
             {{ t.sector }}<template v-if="t.reasons && t.reasons.length"> · {{ t.reasons[0] }}</template>

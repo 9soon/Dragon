@@ -1,13 +1,12 @@
 <script setup>
-import { ref, watch, computed } from 'vue'
+import { computed } from 'vue'
 import BottomSheet from './BottomSheet.vue'
 import ScoreRing from './ScoreRing.vue'
-import Sparkline from './Sparkline.vue'
+import MiniTrend from './MiniTrend.vue'
 import LivePrice from './LivePrice.vue'
 import StockTags from './StockTags.vue'
 import { fmtCap, fmtMoney } from '../lib/format'
 import { sealState } from '../lib/seal'
-import { getTrend } from '../lib/api'
 import { closePick } from '../lib/ui'
 import { useCatalysts, catalystType, isCatalystValid } from '../lib/catalysts'
 
@@ -15,30 +14,6 @@ const props = defineProps({
   pick: { type: Object, default: null },
   quote: { type: Object, default: null }
 })
-
-const trend = ref(null)
-const loading = ref(false)
-let token = 0
-
-watch(
-  () => props.pick,
-  async (pick) => {
-    token++
-    const mine = token
-    trend.value = null
-    if (!pick) return
-    loading.value = true
-    try {
-      const res = await getTrend(pick.secid)
-      if (mine === token) trend.value = res.data
-    } catch (err) {
-      if (mine === token) trend.value = { points: [], preClose: null, failed: true }
-    } finally {
-      if (mine === token) loading.value = false
-    }
-  },
-  { immediate: true }
-)
 
 const ROLE_TEXT = {
   dragon:
@@ -87,7 +62,6 @@ const live = computed(() => {
   }
 })
 
-const points = computed(() => (trend.value && trend.value.points ? trend.value.points.map((x) => x.p) : []))
 const roleText = computed(() => (props.pick ? ROLE_TEXT[props.pick.role] : ''))
 const execution = computed(() => (props.pick ? EXECUTION[props.pick.role] || [] : []))
 const sealInfo = computed(() => sealState(props.pick, props.quote))
@@ -150,19 +124,12 @@ const subtitle = computed(() => {
       </div>
 
       <div class="detail-section">
-        <h4>分时结构</h4>
-        <div class="chart-box">
-          <Sparkline
-            v-if="points.length > 1"
-            :points="points"
-            :baseline="trend ? trend.preClose : null"
-            :height="84"
-            show-baseline
-          />
-          <div v-else class="chart-empty">
-            {{ loading ? '正在读取分时…' : trend && trend.failed ? '分时接口暂不可用' : '暂无分时数据' }}
-          </div>
-        </div>
+        <h4>当日分时（实时）</h4>
+        <MiniTrend :code="pick.code" :height="104" />
+        <p class="trend-note dim">
+          分时来自公开逐分钟行情：盘中约 25 秒自动刷新，休市后显示当日收盘分时；
+          盘前或非交易日显示最近一个交易日的分时，并在左上角标出日期，不冒充当天。
+        </p>
       </div>
 
       <div class="detail-section">
@@ -240,6 +207,12 @@ const subtitle = computed(() => {
 .small-note {
   font-size: 12px;
   line-height: 1.7;
+}
+
+.trend-note {
+  margin: 6px 0 0;
+  font-size: 11px;
+  line-height: 1.65;
 }
 
 .seal-note {
