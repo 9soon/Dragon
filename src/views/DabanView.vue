@@ -1623,4 +1623,103 @@ onBeforeUnmount(() => {
     font-size: 13px;
   }
 }
+
+/* ---------------- PC 宽屏（≥1024px）：居中阅读宽度 + 加宽数值列；<1024px 保持原手机端 ---------------- */
+
+@media (min-width: 1024px) {
+  .db-bar,
+  .db-tabs,
+  .db-body {
+    width: 100%;
+    max-width: 1160px;
+    margin-left: auto;
+    margin-right: auto;
+  }
+
+  .db-bar {
+    padding: 14px 24px 10px;
+  }
+
+  .db-tabs {
+    gap: 6px;
+    padding: 0 18px;
+  }
+
+  .db-tab {
+    flex: 0 1 auto;
+    gap: 7px;
+    padding: 9px 20px 11px;
+    font-size: 14.5px;
+  }
+
+  .db-tab::after {
+    left: 12%;
+    right: 12%;
+  }
+
+  .db-body {
+    gap: 12px;
+    padding: 16px 24px 44px;
+  }
+
+  /* 数值列加宽，板块名不再被压成省略号 */
+  .db-thead,
+  .db-grid {
+    grid-template-columns: minmax(0, 1fr) 170px 130px 150px;
+    column-gap: 14px;
+  }
+
+  .db-thead {
+    padding: 10px 16px 9px;
+    font-size: 11.5px;
+  }
+
+  .db-row {
+    padding: 10px 16px 9px;
+  }
+
+  .db-row > .stag {
+    padding-left: 30px;
+  }
+
+  .db-name {
+    gap: 6px;
+  }
+
+  .db-rank {
+    width: 22px;
+    font-size: 10.5px;
+  }
+
+  .db-name b {
+    font-size: 15.5px;
+  }
+
+  .db-cell b {
+    font-size: 15.5px;
+  }
+
+  .db-c2 b {
+    font-size: 15px;
+  }
+
+  .db-status {
+    font-size: 12.5px !important;
+  }
+
+  .db-sector {
+    font-size: 11.5px;
+  }
+
+  .db-meta {
+    gap: 1px 8px;
+    margin-top: 6px;
+    padding-left: 28px;
+    font-size: 11.5px;
+  }
+
+  .db-meta > span + span::before {
+    margin-right: 8px;
+  }
+}
 </style>

@@ -35,6 +35,30 @@ const tabs = [
 
 <template>
   <nav class="tabbar" aria-label="主导航">
+    <div class="tabbar-brand" aria-hidden="true">
+      <div class="tabbar-mark">
+        <svg viewBox="0 0 48 48">
+          <circle cx="24" cy="24" r="19.5" fill="none" stroke="#f3c777" stroke-opacity=".26" />
+          <circle cx="24" cy="24" r="13" fill="none" stroke="#ff5460" stroke-opacity=".42" />
+          <path
+            d="M9 30c5.4-1.6 7.8-8.2 14.2-8.2 6.1 0 8.1 5.6 15.8 3.4"
+            fill="none"
+            stroke="#ff5460"
+            stroke-width="1.4"
+            stroke-linecap="round"
+          />
+          <circle cx="24" cy="24" r="3.1" fill="#ff5460" />
+          <path
+            d="M24 4v6.2M24 37.8V44M4 24h6.2M37.8 24H44"
+            stroke="#f3c777"
+            stroke-width="2"
+            stroke-linecap="round"
+            opacity=".8"
+          />
+        </svg>
+      </div>
+      <span>龙脉</span>
+    </div>
     <div class="tabbar-inner">
       <button
         v-for="tab in tabs"

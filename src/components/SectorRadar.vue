@@ -1438,4 +1438,34 @@ onBeforeUnmount(() => {
     display: none;
   }
 }
+
+/* PC：摘要四格一行，表格数字列加宽，涨停题材库两列 */
+@media (min-width: 1024px) {
+  .sr-stats {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 9px;
+  }
+
+  .sr-grid {
+    grid-template-columns: minmax(0, 1fr) 96px 112px 112px;
+    column-gap: 8px;
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+
+  .sr-grid--theme {
+    grid-template-columns: minmax(0, 1fr) 64px 64px 108px 108px;
+  }
+
+  .sr-lib-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 22px;
+    align-items: start;
+  }
+
+  .sr-lib-row {
+    padding: 10px 0 9px;
+  }
+}
 </style>

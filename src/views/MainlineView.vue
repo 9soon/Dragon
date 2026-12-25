@@ -129,27 +129,25 @@ const rankedThemes = computed(() =>
 </script>
 
 <template>
-  <div class="view">
-    <GateBanner :gate="dashboard.gate" :sentiment="dashboard.sentiment" />
+  <div class="view mainline-view">
+    <!-- PC 双栏：主栏（决策 / 指数 / 竞价 / 隔夜 / 种子雷达）+ 侧栏（情绪 / 打板入口 / 主线候选 / 题材 / 口径）。
+         手机端 .ml-col 为 display:contents，靠 .ml-oN 的 order 还原原来的单列顺序。 -->
+    <div class="ml-col ml-col--main">
+      <GateBanner class="ml-o1" :gate="dashboard.gate" :sentiment="dashboard.sentiment" />
 
-    <MarketIndex
-      :quote="marketIndex"
-      :live="!!(dashboard.market && dashboard.market.live)"
-    />
+      <MarketIndex
+        class="ml-o2"
+        :quote="marketIndex"
+        :live="!!(dashboard.market && dashboard.market.live)"
+      />
 
-    <MarketMood :sentiment="dashboard.sentiment" />
+      <AuctionBrief
+        class="ml-o5"
+        :market-key="(dashboard.market && dashboard.market.key) || 'closed'"
+        @open-edge="emit('open-edge')"
+      />
 
-    <DabanEntry
-      :market-key="(dashboard.market && dashboard.market.key) || 'closed'"
-      @open-daban="emit('open-daban', $event)"
-    />
-
-    <AuctionBrief
-      :market-key="(dashboard.market && dashboard.market.key) || 'closed'"
-      @open-edge="emit('open-edge')"
-    />
-
-    <section v-if="overnight" class="section">
+    <section v-if="overnight" class="section ml-o6">
       <header class="section-head">
         <span class="section-title">明日隔夜单</span>
         <span
@@ -273,7 +271,7 @@ const rankedThemes = computed(() =>
       </div>
     </section>
 
-    <section v-if="mainline && mlClusters.length" class="section">
+    <section v-if="mainline && mlClusters.length" class="section ml-o7">
       <header class="section-head">
         <span class="section-title">主线种子雷达</span>
         <span class="chip chip--blue">独立观察层</span>
@@ -468,8 +466,18 @@ const rankedThemes = computed(() =>
         补涨需要次日竞价确认。雷达只做观察，三关未过时仍按空仓处理。
       </p>
     </section>
+    </div>
 
-    <section class="section">
+    <div class="ml-col ml-col--rail">
+      <MarketMood class="ml-o3" :sentiment="dashboard.sentiment" />
+
+      <DabanEntry
+        class="ml-o4"
+        :market-key="(dashboard.market && dashboard.market.key) || 'closed'"
+        @open-daban="emit('open-daban', $event)"
+      />
+
+      <section class="section ml-o8">
       <header class="section-head">
         <span class="section-title">主线候选</span>
         <span class="section-count">{{ rankedCandidates.length }} 个 · 按强度排序</span>
@@ -531,7 +539,7 @@ const rankedThemes = computed(() =>
       </div>
     </section>
 
-    <section v-if="newThemes.length" class="section">
+    <section v-if="newThemes.length" class="section ml-o9">
       <header class="section-head">
         <span class="section-title">新起题材</span>
         <span class="section-count">{{ rankedThemes.length }} 个 · 仅观察</span>
@@ -576,7 +584,7 @@ const rankedThemes = computed(() =>
       </div>
     </section>
 
-    <section v-if="fading.length" class="section">
+    <section v-if="fading.length" class="section ml-o10">
       <header class="section-head">
         <span class="section-title">退潮 / 掉队</span>
         <span class="section-count">{{ fading.length }} 个方向</span>
@@ -598,7 +606,7 @@ const rankedThemes = computed(() =>
       </div>
     </section>
 
-    <section class="section">
+    <section class="section ml-o11">
       <header class="section-head">
         <span class="section-title">三关口径</span>
         <span class="section-count">任一不过 · 不构成主线</span>
@@ -635,6 +643,7 @@ const rankedThemes = computed(() =>
         </div>
       </div>
     </section>
+    </div>
   </div>
 </template>
 
@@ -1346,5 +1355,51 @@ const rankedThemes = computed(() =>
   font-size: 10.5px;
   line-height: 1.65;
   color: var(--dim);
+}
+
+/* ---------- 自适应 ----------
+   手机端：.ml-col 退化成 display:contents，用 order 还原原单列顺序；
+   PC（≥1024px）：主栏 + 侧栏双列。 */
+.ml-col {
+  display: contents;
+}
+
+.ml-o1 { order: 1; }
+.ml-o2 { order: 2; }
+.ml-o3 { order: 3; }
+.ml-o4 { order: 4; }
+.ml-o5 { order: 5; }
+.ml-o6 { order: 6; }
+.ml-o7 { order: 7; }
+.ml-o8 { order: 8; }
+.ml-o9 { order: 9; }
+.ml-o10 { order: 10; }
+.ml-o11 { order: 11; }
+
+@media (min-width: 1024px) {
+  .mainline-view {
+    display: grid;
+    grid-template-columns: minmax(0, 1.42fr) minmax(0, 1fr);
+    gap: 20px;
+    align-items: start;
+  }
+
+  .ml-col {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    min-width: 0;
+  }
+
+  .ml-more-cards {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    align-items: start;
+  }
+
+  .ml-history-row {
+    font-size: 12.5px;
+  }
 }
 </style>

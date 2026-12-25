@@ -512,7 +512,7 @@ function tierTone(v) {
 </script>
 
 <template>
-  <div class="view">
+  <div class="view review-view">
     <section class="review-head">
       <div class="eyebrow">盘后复盘 · REVIEW</div>
       <div class="review-title-row">
@@ -1986,7 +1986,7 @@ function tierTone(v) {
       </p>
     </section>
 
-    <section v-if="flowReady" class="section">
+    <section v-if="flowReady" class="section flow-section">
       <header class="section-head">
         <span class="section-title">梯队流转 · 昨日 → 今日</span>
         <span class="section-count">{{ ladderFlow.total }} 家 · 晋级 {{ ladderFlow.promoted }}</span>
@@ -3976,6 +3976,159 @@ function tierTone(v) {
 
   .plan-stance {
     font-size: 16.5px;
+  }
+}
+
+/* ---------------- PC 宽屏（≥1024px）多列排版；<1024px 保持原手机端布局 ---------------- */
+
+@media (min-width: 1024px) {
+  .review-view {
+    display: grid;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    gap: 20px 22px;
+    align-items: start;
+  }
+
+  .review-view > * {
+    grid-column: 1 / -1;
+    min-width: 0;
+  }
+
+  /* 第一行：左边标题卡（7 列）+ 右边情绪温度（5 列） */
+  .review-view > .review-head {
+    grid-column: 1 / span 7;
+    grid-row: 1;
+    align-self: stretch;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    padding: 18px 20px;
+    border-radius: 20px;
+    border: 1px solid var(--line);
+    background:
+      radial-gradient(130% 130% at 100% -10%, rgba(243, 199, 119, 0.1), transparent 55%),
+      linear-gradient(150deg, rgba(20, 27, 40, 0.94), rgba(9, 12, 19, 0.96));
+  }
+
+  .review-view > .review-head .review-title-row h2 {
+    font-size: 28px;
+  }
+
+  .review-view > .review-head .review-desc {
+    max-width: 62ch;
+    font-size: 13px;
+  }
+
+  .review-view > .mood {
+    grid-column: 8 / -1;
+    grid-row: 1;
+    align-self: stretch;
+  }
+
+  /* 推荐复盘 + 隔夜三强 并排（隔夜缺失时推荐复盘占满整行） */
+  .review-view > .rec-audit-section {
+    grid-column: span 8;
+  }
+
+  .review-view > .night-section {
+    grid-column: span 4;
+  }
+
+  .review-view:not(:has(> .night-section)) > .rec-audit-section {
+    grid-column: 1 / -1;
+  }
+
+  /* 作战室：情景推演 3 列；准三关板块多列 */
+  .plan-scenarios {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 9px;
+    align-items: stretch;
+  }
+
+  .near-gate {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    align-items: stretch;
+  }
+
+  .near-gate > .near-gate-head,
+  .near-gate > .near-gate-note {
+    flex: 0 0 100%;
+  }
+
+  .near-gate > .near-gate-row {
+    flex: 1 1 300px;
+    min-width: 0;
+  }
+
+  /* 打板客审美：今日命中 / 明日待选 并排 */
+  .hotshot-section {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 14px 18px;
+    align-items: start;
+  }
+
+  .hotshot-section > .section-head,
+  .hotshot-section > .hotshot-intro {
+    grid-column: 1 / -1;
+  }
+
+  .hotshot-section > .hotshot-panel {
+    min-width: 0;
+  }
+
+  /* 台账统计条：6 格台账在宽屏下一行 6 格，避免第 6 格换行后留下半格灰底；5 格台账保持 3+2 */
+  .rec-stats:has(> .rec-stat:nth-child(6)) {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+
+  .rec-stats:has(> .rec-stat:nth-child(6)) > .rec-stat,
+  .rec-stats:has(> .rec-stat:nth-child(6)) > .rec-stat:nth-child(n + 4) {
+    grid-column: auto;
+  }
+
+  /* 情绪层级卡：一行 6 个 */
+  .tier-grid {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 9px;
+  }
+
+  /* 梯队流转：流转表 + 淘汰名单 并排 */
+  .flow-section {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 14px 18px;
+    align-items: start;
+  }
+
+  .flow-section > .section-head,
+  .flow-section > .section-note {
+    grid-column: 1 / -1;
+  }
+
+  .flow-section > .flow-board,
+  .flow-section > .elim-board {
+    margin-top: 0;
+    min-width: 0;
+  }
+
+  .flow-section:not(:has(> .flow-board)) > .elim-board {
+    grid-column: 1 / -1;
+  }
+
+  /* 涨停板块分布：加宽板块名列与资金列 */
+  .dist-row {
+    grid-template-columns: 150px minmax(0, 1fr) 96px;
+    gap: 12px;
+    padding: 7px 12px;
+  }
+
+  .two-col {
+    gap: 14px;
   }
 }
 </style>

@@ -493,4 +493,34 @@ function manualOf(card) {
     padding: 4px 6px;
   }
 }
+
+/* PC：主线卡两列排布（只有 1 条链时自动占满整行） */
+@media (min-width: 1024px) {
+  .premarket {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+    gap: 12px 14px;
+    align-items: start;
+  }
+
+  .premarket > .section-head,
+  .premarket > .section-note,
+  .premarket > .pm-policy,
+  .premarket > .pm-live,
+  .premarket > .pm-source {
+    grid-column: 1 / -1;
+  }
+
+  /* 成员标签在宽屏下均分多列，避免窄列堆叠 */
+  .pm-members {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+    gap: 6px;
+    align-items: start;
+  }
+
+  .pm-member {
+    max-width: none;
+  }
+}
 </style>

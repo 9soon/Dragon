@@ -42,7 +42,7 @@ const gateEmpty = computed(() => props.dashboard.gate && props.dashboard.gate.ke
 </script>
 
 <template>
-  <div class="view">
+  <div class="view picks-view">
     <section class="pick-head-panel">
       <div class="pick-head-top">
         <div>
@@ -102,13 +102,15 @@ const gateEmpty = computed(() => props.dashboard.gate && props.dashboard.gate.ke
       <p>没有梯队、没有承接、没有催化时，最好的操作往往是不操作。</p>
     </div>
 
-    <PickCard
-      v-for="(pick, idx) in list"
-      :key="pick.code"
-      :pick="pick"
-      :quote="quotes[pick.code]"
-      :rank="idx + 1"
-    />
+    <div v-if="list.length" class="pk-grid">
+      <PickCard
+        v-for="(pick, idx) in list"
+        :key="pick.code"
+        :pick="pick"
+        :quote="quotes[pick.code]"
+        :rank="idx + 1"
+      />
+    </div>
 
     <section class="panel panel-pad scoring-note">
       <h4>观察分怎么来的</h4>
@@ -301,5 +303,60 @@ const gateEmpty = computed(() => props.dashboard.gate && props.dashboard.gate.ke
 
 .scoring-note b {
   color: var(--text-soft);
+}
+
+/* ---------- 自适应 ----------
+   手机端 .pk-grid 保持原来的纵向卡片流（间距与 .view 一致）；
+   PC（≥1024px）：左栏固定说明 + 筛选，右栏卡片自适应多列。 */
+.pk-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+@media (min-width: 768px) {
+  .pk-grid {
+    gap: 18px;
+  }
+}
+
+@media (min-width: 1024px) {
+  .picks-view {
+    display: grid;
+    grid-template-columns: minmax(280px, 330px) minmax(0, 1fr);
+    gap: 20px;
+    align-items: start;
+  }
+
+  .pick-head-panel {
+    grid-column: 1;
+    grid-row: 1 / span 3;
+    position: sticky;
+    top: 20px;
+  }
+
+  .filter-row {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .pk-grid {
+    grid-column: 2;
+    grid-row: 2;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+    gap: 18px;
+    align-items: start;
+  }
+
+  .empty-view {
+    grid-column: 2;
+    grid-row: 2;
+  }
+
+  .scoring-note {
+    grid-column: 2;
+    grid-row: 3;
+  }
 }
 </style>

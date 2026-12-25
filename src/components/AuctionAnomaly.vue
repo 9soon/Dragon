@@ -622,4 +622,33 @@ function tagClass(tag) {
     font-size: 10px;
   }
 }
+
+/* PC：方向卡两列，方向内个股两列，孤立异动两列 */
+@media (min-width: 1024px) {
+  .aa-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    align-items: start;
+  }
+
+  .aa-stocks {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+    align-items: start;
+  }
+
+  .aa-loners {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 18px;
+    align-items: start;
+  }
+
+  .aa-loners > .aa-sub,
+  .aa-loners > .aa-loner-note {
+    grid-column: 1 / -1;
+  }
+}
 </style>

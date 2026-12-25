@@ -565,7 +565,7 @@ const currentGate = computed(() => props.dashboard && props.dashboard.gate)
 </script>
 
 <template>
-  <div class="view">
+  <div class="view strategy-view">
     <section class="mantra">
       <div class="eyebrow">交易总纲 · MANTRA</div>
       <h3>龙头口诀</h3>
@@ -910,7 +910,7 @@ const currentGate = computed(() => props.dashboard && props.dashboard.gate)
       </div>
     </section>
 
-    <section class="section">
+    <section class="section split-2">
       <header class="section-head">
         <span class="section-title">情绪周期 · 节点票 · 基因分</span>
         <span class="section-count">把“强”拆成可解释的分数</span>
@@ -999,7 +999,7 @@ const currentGate = computed(() => props.dashboard && props.dashboard.gate)
       </div>
     </section>
 
-    <section class="section">
+    <section class="section split-2">
       <header class="section-head">
         <span class="section-title">复盘作战室 · 明天怎么打</span>
         <span class="section-count">只做前排核心</span>
@@ -1156,7 +1156,7 @@ const currentGate = computed(() => props.dashboard && props.dashboard.gate)
       </div>
     </section>
 
-    <section class="section">
+    <section class="section split-2">
       <header class="section-head">
         <span class="section-title">打板客审美 · 三家公开思路</span>
         <span class="section-count">公开访谈与复盘 · 未验证胜率</span>
@@ -1234,7 +1234,7 @@ const currentGate = computed(() => props.dashboard && props.dashboard.gate)
       </div>
     </section>
 
-    <section class="section">
+    <section class="section split-2">
       <header class="section-head">
         <span class="section-title">老龙头画像 · 六维与口径</span>
         <span class="section-count">历史样本 · 不是准确率</span>
@@ -2368,5 +2368,113 @@ const currentGate = computed(() => props.dashboard && props.dashboard.gate)
   font-size: 10.4px;
   line-height: 1.6;
   color: var(--dim);
+}
+
+/* ---------------- PC 宽屏（≥1024px）多列排版；<1024px 保持原手机端单列 ---------------- */
+
+@media (min-width: 1024px) {
+  /* 战法是说明文档：限制阅读宽度并居中，内部拆成双列卡片 */
+  .strategy-view {
+    width: 100%;
+    max-width: 1180px;
+    margin: 0 auto;
+  }
+
+  .strategy-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .strategy-item {
+    min-width: 0;
+  }
+
+  /* 三种/四种龙头角色：两列两行 */
+  .strategy-list:has(> .role-card) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  /* 标准化流程：盘后 / 盘前 / 盘中 三列并排 */
+  .workflow {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    align-items: start;
+  }
+
+  /* 指定分节内：标题占整行，其余面板 / 卡片排成两列 */
+  .split-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 16px;
+    align-items: start;
+  }
+
+  .split-2 > * {
+    margin-top: 0;
+    margin-bottom: 0;
+    min-width: 0;
+  }
+
+  .split-2 > .section-head,
+  .split-2 > .window-grid,
+  .split-2 > .trader-grid,
+  .split-2 > .profile-grid {
+    grid-column: 1 / -1;
+  }
+
+  .window-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .profile-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .trader-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .accuracy-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    align-items: start;
+  }
+
+  .discipline-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px 26px;
+  }
+
+  .formula {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 22px;
+    align-items: start;
+  }
+
+  .source-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px 22px;
+    align-items: start;
+  }
+
+  .source-list > .divider {
+    grid-column: 1 / -1;
+  }
+
+  .nos-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 22px;
+  }
 }
 </style>

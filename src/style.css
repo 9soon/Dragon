@@ -2661,6 +2661,11 @@ strong {
   align-items: center;
 }
 
+/* PC 侧边栏品牌区：手机端隐藏，只在 ≥1024px 的左侧导航里出现 */
+.tabbar-brand {
+  display: none;
+}
+
 .tab {
   position: relative;
   display: flex;
@@ -3487,6 +3492,205 @@ strong {
   .sector,
   .pick {
     padding: 16px;
+  }
+}
+
+/* ---------------- Desktop / PC 宽屏自适应（≥1024px） ----------------
+   手机端（<1024px）保持原来的 620px 单列 + 底部 TabBar 不变；
+   这里只加宽屏覆盖：左侧固定导航栏、宽容器、居中弹层与各页多列排版。 */
+
+@media (min-width: 1024px) {
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  .app-shell {
+    max-width: none;
+    margin: 0;
+    padding: 0 0 56px 92px;
+    border-left: 0;
+    border-right: 0;
+    background: none;
+    box-shadow: none;
+  }
+
+  .app-main {
+    width: 100%;
+    max-width: 1480px;
+    margin: 0 auto;
+    padding: 0 32px;
+  }
+
+  .view {
+    gap: 20px;
+    padding: 22px 0;
+  }
+
+  .app-header {
+    padding: 12px 32px 10px;
+  }
+
+  .app-header::after {
+    left: 32px;
+    right: 32px;
+  }
+
+  .header-top,
+  .header-meta {
+    max-width: 1416px;
+    margin-left: auto;
+    margin-right: auto;
+  }
+
+  .warning-bar,
+  .stale-bar {
+    max-width: 1416px;
+    margin-left: auto;
+    margin-right: auto;
+  }
+
+  /* 底部 TabBar → 左侧固定导航栏（92px） */
+  .tabbar {
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 92px;
+    max-width: none;
+    transform: none;
+    padding: 16px 0 14px;
+    display: flex;
+    flex-direction: column;
+    border-top: 0;
+    border-right: 1px solid rgba(255, 255, 255, 0.07);
+    background: linear-gradient(180deg, rgba(10, 13, 21, 0.985), rgba(5, 7, 12, 0.99));
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .tabbar::before {
+    display: none;
+  }
+
+  .tabbar-brand {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 0 14px;
+    margin-bottom: 10px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    color: var(--gold);
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.2em;
+    text-indent: 0.2em;
+  }
+
+  .tabbar-mark {
+    width: 38px;
+    height: 38px;
+    display: grid;
+    place-items: center;
+    border-radius: 12px;
+    background:
+      radial-gradient(circle at 50% 35%, rgba(255, 84, 96, 0.2), transparent 62%),
+      linear-gradient(150deg, #191f2b, #0a0d13);
+    border: 1px solid rgba(243, 199, 119, 0.25);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.08),
+      0 6px 18px rgba(0, 0, 0, 0.4);
+  }
+
+  .tabbar-mark svg {
+    width: 28px;
+    height: 28px;
+  }
+
+  .tabbar-inner {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    height: auto;
+    width: 100%;
+    padding: 0 10px;
+  }
+
+  .tab {
+    flex: 0 0 auto;
+    height: 64px;
+    gap: 5px;
+    border-radius: 14px;
+    font-size: 12px;
+    letter-spacing: 0.14em;
+    transition: color 0.2s ease, background 0.2s ease, box-shadow 0.2s ease;
+  }
+
+  .tab:hover {
+    color: var(--text-soft);
+    background: rgba(255, 255, 255, 0.035);
+  }
+
+  .tab.is-active {
+    color: var(--gold);
+    background: linear-gradient(140deg, rgba(243, 199, 119, 0.16), rgba(243, 199, 119, 0.035));
+    box-shadow: inset 0 0 0 1px rgba(243, 199, 119, 0.22);
+  }
+
+  .tab.is-active::after {
+    top: 50%;
+    left: -10px;
+    width: 3px;
+    height: 26px;
+    border-radius: 0 3px 3px 0;
+    transform: translateY(-50%);
+  }
+
+  .tab:active {
+    transform: none;
+  }
+
+  /* 底部抽屉 → 居中弹窗 */
+  .sheet-root {
+    align-items: center;
+    padding: 28px;
+  }
+
+  .sheet {
+    max-width: 680px;
+    max-height: 86vh;
+    border-radius: 22px;
+    border-bottom: 1px solid var(--line-strong);
+    box-shadow: 0 34px 90px rgba(0, 0, 0, 0.62);
+    padding-bottom: 0;
+  }
+
+  .sheet__handle {
+    display: none;
+  }
+
+  .sheet__head {
+    padding: 18px 20px 14px;
+  }
+
+  .sheet__title h3 {
+    font-size: 19px;
+  }
+
+  .sheet__body {
+    padding: 18px 20px 24px;
+  }
+
+  .sheet-enter-from .sheet,
+  .sheet-leave-to .sheet {
+    transform: translateY(16px) scale(0.98);
+  }
+
+  /* 提示条对齐内容区中心，而不是整屏中心 */
+  .toast {
+    left: calc(50% + 46px);
+    bottom: 34px;
   }
 }
 

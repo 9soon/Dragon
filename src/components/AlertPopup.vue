@@ -854,4 +854,16 @@ function onCatalyst() {
     font-size: 12px;
   }
 }
+
+/* PC：左侧有 92px 导航栏，弹窗在内容区水平居中（中心 = 50% + 46px） */
+@media (min-width: 1024px) {
+  .alert-pop {
+    top: 20px;
+    left: calc(50% + 46px);
+    right: auto;
+    width: 460px;
+    max-width: calc(100vw - 140px);
+    margin: 0 0 0 -230px;
+  }
+}
 </style>

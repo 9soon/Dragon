@@ -746,6 +746,7 @@ onBeforeUnmount(() => {
 
     <!-- ================= auction ================= -->
     <template v-if="segment === 'auction'">
+      <div class="edge-seg edge-seg--auction">
       <div v-if="auctionError" class="error-strip">
         <span>竞价接口异常</span>
         <p>{{ auctionError }}</p>
@@ -1182,6 +1183,7 @@ onBeforeUnmount(() => {
           涨幅 2%–7%、竞价额 ≥ 昨日成交 3%、预警分 ≥78，且无核按钮风险；条件不齐就空仓。
         </p>
 
+        <div class="auction-cards">
         <article
           v-for="(c, idx) in visibleAuction"
           :key="c.code"
@@ -1372,6 +1374,7 @@ onBeforeUnmount(() => {
             </template>
           </div>
         </article>
+        </div>
 
         <button
           v-if="auctionCards.length > 6"
@@ -1412,10 +1415,12 @@ onBeforeUnmount(() => {
           <p class="dim">{{ auction.source }}</p>
         </section>
       </template>
+      </div>
     </template>
 
     <!-- ================= overnight ================= -->
     <template v-else-if="segment === 'overnight'">
+      <div class="edge-seg edge-seg--overnight">
       <div v-if="overnightError" class="error-strip">
         <span>隔夜接口异常</span>
         <p>{{ overnightError }}</p>
@@ -1476,7 +1481,7 @@ onBeforeUnmount(() => {
           <i>查看 →</i>
         </div>
 
-        <div v-if="overnightRecs.length">
+        <div v-if="overnightRecs.length" class="overnight-recs">
           <header class="section-head">
             <span class="section-title">隔夜计划候选</span>
             <span class="section-count">{{ overnightRecs.length }} / 3 只 · 按隔夜分</span>
@@ -1617,7 +1622,7 @@ onBeforeUnmount(() => {
           <p>{{ overnight.reason }}</p>
         </div>
 
-        <section v-if="overnightPrepShown.length" class="section">
+        <section v-if="overnightPrepShown.length" class="section overnight-prep">
           <header class="section-head">
             <span class="section-title">
               {{ overnightRecs.length ? '准备池其余观察' : '准备池 · 2 板以上连板核心' }}
@@ -1810,10 +1815,12 @@ onBeforeUnmount(() => {
           <p class="dim">{{ overnight.source }}</p>
         </section>
       </template>
+      </div>
     </template>
 
     <!-- ================= profile ================= -->
     <template v-else>
+      <div class="edge-seg edge-seg--profile">
       <section class="profile-hero">
         <div class="eyebrow">历史样本 · DRAGON DNA</div>
         <h2>老龙头画像</h2>
@@ -1960,6 +1967,7 @@ onBeforeUnmount(() => {
         <div class="glyph">样</div>
         <b>画像尚未建立</b>
         <p>点击「重建样本」回溯最近交易日；上游涨停池大约只保留 15 个交易日。</p>
+      </div>
       </div>
     </template>
   </div>
@@ -4346,6 +4354,94 @@ onBeforeUnmount(() => {
   .ac-card,
   .on-card {
     padding: 11px;
+  }
+}
+
+/* ---------- PC 宽屏自适应（≥1024px） ----------
+   每个分段包一层 .edge-seg：手机端保持原单列（纵向 flex + 14px 间距，与 .edge-view 一致）；
+   .auction-cards 手机端 display:contents，让候选卡沿用原 14px 间距；
+   PC 端 12 列网格，默认整行，只有重复卡片（候选 / 溢出 / 尾盘 / 隔夜 / 准备池）多列并排。 */
+.edge-seg {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.auction-cards {
+  display: contents;
+}
+
+@media (min-width: 1024px) {
+  .edge-seg {
+    display: grid;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    gap: 16px 18px;
+    align-items: start;
+  }
+
+  .edge-seg > * {
+    grid-column: 1 / -1;
+    min-width: 0;
+  }
+
+  .auction-cards {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+    gap: 16px 18px;
+    align-items: start;
+  }
+
+  .tail-list,
+  .spill-list {
+    grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+    gap: 12px;
+    align-items: start;
+  }
+
+  .spill-triggers,
+  .ssb-list {
+    grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+    gap: 10px;
+    align-items: start;
+  }
+
+  .overnight-recs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    align-items: start;
+  }
+
+  .overnight-recs > .section-head {
+    grid-column: 1 / -1;
+  }
+
+  .overnight-recs > .on-card {
+    margin-top: 0;
+    min-width: 0;
+  }
+
+  .overnight-prep {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 14px;
+    align-items: start;
+  }
+
+  .overnight-prep > .section-head,
+  .overnight-prep > .section-note {
+    grid-column: 1 / -1;
+  }
+
+  .overnight-prep > .prep-card {
+    margin-bottom: 0;
+    min-width: 0;
+  }
+
+  .stat-grid {
+    grid-template-columns: repeat(6, 1fr);
   }
 }
 </style>
